@@ -174,7 +174,8 @@ fn main() {
     let want_top = !cfg.dock_mode && cfg.align_taskbar_top;
     if cfg.align_taskbar_top || cfg.hide_native_taskbar || cfg.dock_mode {
         let changed = taskbar_ctrl::set_native_taskbar_edge(want_top, cfg.hide_native_taskbar);
-        if changed {
+        let uptime_ms = unsafe { windows::Win32::System::SystemInformation::GetTickCount64() };
+        if changed && uptime_ms > 45_000 {
             taskbar_ctrl::apply_taskbar_edge_and_restart(want_top, cfg.hide_native_taskbar);
         }
     }

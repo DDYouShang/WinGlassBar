@@ -379,6 +379,25 @@ unsafe extern "system" fn tray_monitor_wnd_proc(
 /// registers its real `NOTIFYICONDATA` and supports native left/right-click menus!
 pub fn start_tray_monitor() {
     std::thread::spawn(|| unsafe {
+        // CRITICAL: Never create our proxy `Shell_TrayWnd` before Explorer creates its own!
+        // If `Shell_TrayWnd` already exists when `explorer.exe` initializes at logon,
+        // Explorer assumes the shell is already running and SKIPS launching all HKCU\Run & Startup apps!
+        let mut waited_for_explorer = false;
+        for _ in 0..200 {
+            if let Ok(found) = FindWindowExW(HWND::default(), HWND::default(), w!("Shell_TrayWnd"), None) {
+                if !found.0.is_null() {
+                    break;
+                }
+            }
+            waited_for_explorer = true;
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        // During early boot/logon, give Explorer a brief window to finish launching HKCU\Run apps
+        let uptime_ms = windows::Win32::System::SystemInformation::GetTickCount64();
+        if waited_for_explorer || uptime_ms < 60_000 {
+            std::thread::sleep(Duration::from_millis(3000));
+        }
+
         let tb_msg = RegisterWindowMessageW(w!("TaskbarCreated"));
         let _ = TASKBAR_CREATED_MSG.set(tb_msg);
 
