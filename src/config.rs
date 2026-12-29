@@ -139,7 +139,7 @@ impl Default for AppConfig {
             dock_mode: true,
             immersive_bar: true,
             island_mode: true,
-            reserve_work_area: false,
+            reserve_work_area: true,
             modules: ModulesConfig::default(),
             toast: ToastConfig::default(),
             clock: ClockConfig::default(),
