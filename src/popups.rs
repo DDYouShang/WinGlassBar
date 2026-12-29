@@ -58,6 +58,7 @@ pub enum PopupKind {
 pub enum PopupAction {
     None,
     ConfigChanged,
+    DockModeChanged,
     ExitApp,
     ReloadConfig,
 }
@@ -638,7 +639,7 @@ impl PopupManager {
             PopupKind::ContextMenu => (190, 178),
             PopupKind::Settings => {
                 self.settings_backup = Some(cfg.clone());
-                (440, 624)
+                (440, 724)
             }
             PopupKind::ConfirmUninstall => {
                 self.uninstall_delete_cfg = false;
@@ -1958,12 +1959,14 @@ impl PopupManager {
                     draw_toggle_switch_t(rt, w - 58.0, ay_opt + 3.0, step_switch("set_autostart", auto_on));
                     new_hits.push(HitZone { rect: D2D_RECT_F { left: 20.0, top: ay_opt, right: w - 20.0, bottom: ay_opt + 24.0 }, tag: "set_autostart".into() });
 
-                    // Sub-option under Autostart: indented with L-connector
+                    // Sub-options under Autostart: indented with tree connector
                     let py_opt = 248.0;
+                    let ey_opt = 280.0;
                     let sub_alpha = if auto_on { 0.85 } else { 0.35 };
-                    // Subtle tree connector "└"
-                    draw_rounded_box(rt, D2D_RECT_F { left: 26.0, top: ay_opt + 24.0, right: 27.5, bottom: py_opt + 13.0 }, 0.5, rgba(255, 255, 255, 0.24), None);
+                    // Tree connector "├" and "└"
+                    draw_rounded_box(rt, D2D_RECT_F { left: 26.0, top: ay_opt + 24.0, right: 27.5, bottom: ey_opt + 13.0 }, 0.5, rgba(255, 255, 255, 0.24), None);
                     draw_rounded_box(rt, D2D_RECT_F { left: 26.0, top: py_opt + 11.5, right: 35.0, bottom: py_opt + 13.0 }, 0.5, rgba(255, 255, 255, 0.24), None);
+                    draw_rounded_box(rt, D2D_RECT_F { left: 26.0, top: ey_opt + 11.5, right: 35.0, bottom: ey_opt + 13.0 }, 0.5, rgba(255, 255, 255, 0.24), None);
                     draw_text(
                         rt,
                         "优先启动以更快替换任务栏",
@@ -1981,8 +1984,37 @@ impl PopupManager {
                         new_hits.push(HitZone { rect: D2D_RECT_F { left: 40.0, top: py_opt, right: w - 20.0, bottom: py_opt + 24.0 }, tag: "set_high_prio".into() });
                     }
 
+                    draw_text(
+                        rt,
+                        "以管理员权限启动",
+                        &fmt_small,
+                        D2D_RECT_F { left: 40.0, top: ey_opt, right: w - 70.0, bottom: ey_opt + 24.0 },
+                        rgba(245, 247, 250, sub_alpha),
+                    );
+                    draw_toggle_switch_t(
+                        rt,
+                        w - 58.0,
+                        ey_opt + 3.0,
+                        step_switch("set_elevated", auto_on && cfg.elevated_autostart),
+                    );
+                    if auto_on {
+                        new_hits.push(HitZone { rect: D2D_RECT_F { left: 40.0, top: ey_opt, right: w - 20.0, bottom: ey_opt + 24.0 }, tag: "set_elevated".into() });
+                    }
+
+                    // Bottom macOS-style Dock toggle
+                    let dy_opt = 314.0;
+                    draw_text(rt, "底部程序坞模式", &fmt_ui, D2D_RECT_F { left: 20.0, top: dy_opt, right: w - 70.0, bottom: dy_opt + 24.0 }, rgba(245, 247, 250, 0.92));
+                    draw_toggle_switch_t(rt, w - 58.0, dy_opt + 3.0, step_switch("set_dock_mode", cfg.dock_mode));
+                    new_hits.push(HitZone { rect: D2D_RECT_F { left: 20.0, top: dy_opt, right: w - 20.0, bottom: dy_opt + 24.0 }, tag: "set_dock_mode".into() });
+
+                    // Adaptive wallpaper/app-tinted capsules toggle
+                    let iy_opt = 346.0;
+                    draw_text(rt, "沉浸式胶囊变色", &fmt_ui, D2D_RECT_F { left: 20.0, top: iy_opt, right: w - 70.0, bottom: iy_opt + 24.0 }, rgba(245, 247, 250, 0.92));
+                    draw_toggle_switch_t(rt, w - 58.0, iy_opt + 3.0, step_switch("set_immersive_bar", cfg.immersive_bar));
+                    new_hits.push(HitZone { rect: D2D_RECT_F { left: 20.0, top: iy_opt, right: w - 20.0, bottom: iy_opt + 24.0 }, tag: "set_immersive_bar".into() });
+
                     // Modules 2-col switches
-                    draw_text(rt, "顶栏模块", &fmt_small, D2D_RECT_F { left: 20.0, top: 286.0, right: w - 20.0, bottom: 306.0 }, rgba(245, 247, 250, 0.62));
+                    draw_text(rt, "顶栏模块", &fmt_small, D2D_RECT_F { left: 20.0, top: 384.0, right: w - 20.0, bottom: 404.0 }, rgba(245, 247, 250, 0.62));
                     let mods: [(&'static str, &str, bool); 11] = [
                         ("mod_ql", "快速启动", cfg.modules.quick_launch),
                         ("mod_tb", "任务栏", cfg.modules.taskbar),
@@ -2000,7 +2032,7 @@ impl PopupManager {
                         let col = (i % 2) as f32;
                         let row = (i / 2) as f32;
                         let mx = 20.0 + col * 204.0;
-                        let my = 314.0 + row * 36.0;
+                        let my = 412.0 + row * 36.0;
                         draw_text(rt, lbl, &fmt_ui, D2D_RECT_F { left: mx, top: my, right: mx + 140.0, bottom: my + 24.0 }, rgba(245, 247, 250, 0.92));
                         draw_toggle_switch_t(rt, mx + 150.0, my + 3.0, step_switch(*tag, *val));
                         new_hits.push(HitZone { rect: D2D_RECT_F { left: mx, top: my, right: mx + 190.0, bottom: my + 26.0 }, tag: (*tag).into() });
@@ -2328,11 +2360,31 @@ impl PopupManager {
             self.pending_action = PopupAction::ConfigChanged;
         } else if tag == "set_autostart" {
             let cur = crate::config::is_autostart_enabled();
-            crate::config::set_autostart_enabled(!cur);
+            let next = !cur;
+            crate::config::set_autostart_enabled(next);
+            if next && cfg.elevated_autostart {
+                let _ = crate::config::sync_autostart_task(true, cfg.high_priority);
+            }
             self.pending_action = PopupAction::ConfigChanged;
         } else if tag == "set_high_prio" {
             cfg.high_priority = !cfg.high_priority;
             crate::config::apply_process_priority(cfg.high_priority);
+            if crate::config::is_autostart_enabled() {
+                let _ = crate::config::sync_autostart_task(cfg.elevated_autostart, cfg.high_priority);
+            }
+            self.pending_action = PopupAction::ConfigChanged;
+        } else if tag == "set_elevated" {
+            cfg.elevated_autostart = !cfg.elevated_autostart;
+            if crate::config::is_autostart_enabled() {
+                let _ = crate::config::sync_autostart_task(cfg.elevated_autostart, cfg.high_priority);
+            }
+            self.pending_action = PopupAction::ConfigChanged;
+        } else if tag == "set_dock_mode" {
+            cfg.dock_mode = !cfg.dock_mode;
+            cfg.align_taskbar_top = !cfg.dock_mode;
+            self.pending_action = PopupAction::DockModeChanged;
+        } else if tag == "set_immersive_bar" {
+            cfg.immersive_bar = !cfg.immersive_bar;
             self.pending_action = PopupAction::ConfigChanged;
         } else if tag.starts_with("mod_") {
             match tag {

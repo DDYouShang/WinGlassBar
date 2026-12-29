@@ -32,13 +32,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_RBUTTON, VK_SPACE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClassNameW, GetCursorPos, GetMessageW,
-    GetSystemMetrics, GetWindowThreadProcessId, KillTimer, PostQuitMessage, RegisterClassW,
-    SetTimer, ShowWindow, TranslateMessage, WindowFromPoint, CS_HREDRAW, CS_VREDRAW, MSG,
-    SM_CXSCREEN, SW_HIDE, SW_SHOWNOACTIVATE, WM_CAPTURECHANGED, WM_DESTROY, WM_HOTKEY,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN,
-    WM_RBUTTONUP, WM_TIMER, WM_USER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClassNameW, GetCursorPos,
+    GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindowRect, GetWindowThreadProcessId,
+    IsZoomed, KillTimer, PostQuitMessage, RegisterClassW, SetTimer, ShowWindow, TranslateMessage,
+    WindowFromPoint, CS_HREDRAW, CS_VREDRAW, MSG, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE,
+    SW_SHOWNOACTIVATE, WM_CAPTURECHANGED, WM_DESTROY, WM_HOTKEY, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER, WM_USER,
+    WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -59,6 +59,7 @@ const APPBAR_CALLBACK: u32 = WM_USER + 101;
 const WM_ANIM_TICK: u32 = WM_USER + 102;
 const TIMER_REFRESH: usize = 1;
 const TIMER_TRAY_WATCH: usize = 2;
+const TIMER_DOCK_WATCH: usize = 3;
 const HOTKEY_QL: i32 = 1001;
 
 #[derive(Clone)]
@@ -71,7 +72,17 @@ struct BarHit {
 struct BarApp {
     hwnd: HWND,
     tooltip_hwnd: HWND,
+    dock_hwnd: HWND,
     screen_w: i32,
+    screen_h: i32,
+    dock_hover_x: f32,
+    dock_hover_y: f32,
+    dock_tracking: bool,
+    dock_hits: Vec<BarHit>,
+    dock_scales: HashMap<isize, Spring>,
+    dock_hide_spring: Spring,
+    dock_revealed: bool,
+    dock_leave_at: Option<Instant>,
     cfg: AppConfig,
     d2d: D2DContext,
     cpu: CpuTracker,
@@ -88,6 +99,7 @@ struct BarApp {
     tray_dragging: bool,
     tray_watch_was_down: bool,
     last_tray_rclick_pid: u32,
+    last_tray_lclick: Option<(String, Instant)>,
     pill_rects: Vec<(String, D2D_RECT_F)>,
     pill_target_rects: Vec<(String, D2D_RECT_F)>,
     pill_drag_id: Option<String>,
@@ -108,6 +120,9 @@ struct BarApp {
     pill_anim_x: HashMap<String, Spring>,
     pill_anim_w: HashMap<String, Spring>,
     pill_hover_t: HashMap<String, Spring>,
+    glass_strip: Vec<(f32, f32, f32)>,
+    pill_tints: HashMap<String, (f32, f32, f32, f32)>,
+    bar_light_polarity: f32,
     tray_anim_x: HashMap<String, Spring>,
     tooltip_shown_at: Instant,
     tooltip_last_id: String,
@@ -145,13 +160,11 @@ fn main() {
     let cfg = AppConfig::load();
     config::apply_process_priority(cfg.high_priority);
     config::ensure_embedded_font();
-    if cfg.align_taskbar_top || cfg.hide_native_taskbar {
-        let changed = taskbar_ctrl::align_native_taskbar_top_and_autohide(
-            cfg.align_taskbar_top,
-            cfg.hide_native_taskbar,
-        );
+    let want_top = !cfg.dock_mode && cfg.align_taskbar_top;
+    if cfg.align_taskbar_top || cfg.hide_native_taskbar || cfg.dock_mode {
+        let changed = taskbar_ctrl::set_native_taskbar_edge(want_top, cfg.hide_native_taskbar);
         if changed {
-            taskbar_ctrl::restart_explorer_once();
+            taskbar_ctrl::apply_taskbar_edge_and_restart(want_top, cfg.hide_native_taskbar);
         }
     }
     if cfg.hide_native_taskbar {
@@ -191,7 +204,17 @@ fn main() {
         };
         let _ = RegisterClassW(&tip_wc);
 
+        let dock_wc = WNDCLASSW {
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(dock_wnd_proc),
+            hInstance: hinst.into(),
+            lpszClassName: w!("WinGlassDockWnd"),
+            ..Default::default()
+        };
+        let _ = RegisterClassW(&dock_wc);
+
         let screen_w = GetSystemMetrics(SM_CXSCREEN);
+        let screen_h = GetSystemMetrics(SM_CYSCREEN);
         let total_h_dip = cfg.bar_height + cfg.bar_padding_top;
         let total_h_phys = d2d.px(total_h_dip);
 
@@ -227,16 +250,43 @@ fn main() {
         )
         .unwrap_or_default();
 
+        let dock_hwnd = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+            w!("WinGlassDockWnd"),
+            w!(""),
+            WS_POPUP,
+            0,
+            0,
+            10,
+            10,
+            HWND::default(),
+            None,
+            hinst,
+            None,
+        )
+        .unwrap_or_default();
+
         taskbar_ctrl::register_appbar(hwnd, screen_w, total_h_phys, APPBAR_CALLBACK);
         let _ = RegisterHotKey(hwnd, HOTKEY_QL, MOD_CONTROL | MOD_ALT, VK_SPACE.0 as u32);
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         SetTimer(hwnd, TIMER_REFRESH, 1000, None);
+        SetTimer(hwnd, TIMER_DOCK_WATCH, 90, None);
 
         let dpi_scale = d2d.scale;
         let mut app = Box::new(BarApp {
             hwnd,
             tooltip_hwnd,
+            dock_hwnd,
             screen_w,
+            screen_h,
+            dock_hover_x: -1.0,
+            dock_hover_y: -1.0,
+            dock_tracking: false,
+            dock_hits: Vec::new(),
+            dock_scales: HashMap::new(),
+            dock_hide_spring: Spring::new(0.0, 560.0, 0.92),
+            dock_revealed: false,
+            dock_leave_at: None,
             cfg,
             d2d,
             cpu: CpuTracker::default(),
@@ -253,6 +303,7 @@ fn main() {
             tray_dragging: false,
             tray_watch_was_down: false,
             last_tray_rclick_pid: 0,
+            last_tray_lclick: None,
             pill_rects: Vec::new(),
             pill_target_rects: Vec::new(),
             pill_drag_id: None,
@@ -273,6 +324,9 @@ fn main() {
             pill_anim_x: HashMap::new(),
             pill_anim_w: HashMap::new(),
             pill_hover_t: HashMap::new(),
+            glass_strip: Vec::new(),
+            pill_tints: HashMap::new(),
+            bar_light_polarity: 0.0,
             tray_anim_x: HashMap::new(),
             tooltip_shown_at: Instant::now(),
             tooltip_last_id: String::new(),
@@ -313,6 +367,72 @@ unsafe extern "system" fn tip_wnd_proc(
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
+unsafe extern "system" fn dock_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let ptr = APP_PTR.with(|c| *c.borrow());
+    if ptr.is_null() {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    let app = &mut *ptr;
+
+    match msg {
+        WM_MOUSEMOVE => {
+            if !app.dock_tracking {
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                if TrackMouseEvent(&mut tme).is_ok() {
+                    app.dock_tracking = true;
+                }
+            }
+            app.dock_leave_at = None;
+            app.dock_hover_x = (lparam.0 & 0xFFFF) as i16 as f32 / app.d2d.scale;
+            app.dock_hover_y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / app.d2d.scale;
+            let _ = app.render_dock(0.008);
+            app.ensure_anim();
+            return LRESULT(0);
+        }
+        WM_MOUSELEAVE => {
+            app.dock_tracking = false;
+            app.dock_hover_x = -1.0;
+            app.dock_hover_y = -1.0;
+            app.dock_leave_at = Some(Instant::now());
+            let _ = app.render_dock(0.008);
+            app.ensure_anim();
+            return LRESULT(0);
+        }
+        WM_LBUTTONDOWN | WM_RBUTTONDOWN => {
+            let x = (lparam.0 & 0xFFFF) as i16 as f32 / app.d2d.scale;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / app.d2d.scale;
+            if let Some(hit) = app.dock_hits.iter().find(|h| rect_contains(h.rect, x, y)).cloned() {
+                if let Some(raw) = hit.id.strip_prefix("app:") {
+                    if let Ok(hwnd_val) = raw.parse::<isize>() {
+                        if msg == WM_RBUTTONDOWN {
+                            window_list::close_window(hwnd_val);
+                        } else {
+                            window_list::toggle_window(hwnd_val);
+                        }
+                        app.apps = window_list::list_taskbar_apps(app.hwnd);
+                        let _ = app.render_dock(0.008);
+                        app.ensure_anim();
+                    }
+                }
+            }
+            return LRESULT(0);
+        }
+        _ => {}
+    }
+
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
 unsafe extern "system" fn bar_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -334,6 +454,9 @@ unsafe extern "system" fn bar_wnd_proc(
         WM_TIMER => {
             if wparam.0 == TIMER_TRAY_WATCH {
                 app.check_tray_outside_click();
+            } else if wparam.0 == TIMER_DOCK_WATCH {
+                app.update_glass_strip();
+                app.check_dock_auto_hide();
             } else {
                 app.on_tick();
             }
@@ -445,6 +568,7 @@ impl BarApp {
         self.last_anim_at = now;
 
         let bar_dirty = self.render_inner(dt);
+        let dock_dirty = self.render_dock(dt);
         let toast_dirty = self.popups.tick_toasts(&self.cfg, self.screen_w, &self.d2d, dt);
         let popup_dirty = self.popups.needs_anim();
         if popup_dirty && self.popups.kind != PopupKind::None {
@@ -454,7 +578,7 @@ impl BarApp {
         if tip_dirty {
             self.render_tooltip();
         }
-        if !bar_dirty && !toast_dirty && !popup_dirty && !tip_dirty {
+        if !bar_dirty && !dock_dirty && !toast_dirty && !popup_dirty && !tip_dirty {
             self.vsync.sleep();
         }
     }
@@ -562,8 +686,19 @@ impl BarApp {
                 }
                 let _ = self.cfg.save();
             } else {
-                tray::send_tray_click(&item, tray::TrayClick::Left);
-                self.set_tray_expanded(false);
+                let is_dbl = self
+                    .last_tray_lclick
+                    .as_ref()
+                    .map(|(k, t)| k == &item.key && t.elapsed() < Duration::from_millis(450))
+                    .unwrap_or(false);
+                if is_dbl {
+                    self.last_tray_lclick = None;
+                    tray::send_tray_click(&item, tray::TrayClick::DoubleLeft);
+                } else {
+                    self.last_tray_lclick = Some((item.key.clone(), Instant::now()));
+                    tray::send_tray_click(&item, tray::TrayClick::Left);
+                }
+                // Keep tray expanded so user can double-click icons that require it
             }
             self.render();
         }
@@ -654,6 +789,38 @@ impl BarApp {
             self.sort_tray_items();
         }
 
+        let bar_bottom_px = self.d2d.px(self.cfg.bar_height + self.cfg.bar_padding_top + 2);
+        if self.cfg.hide_native_taskbar {
+            taskbar_ctrl::hide_native_taskbar();
+        }
+        taskbar_ctrl::ensure_top_work_area(bar_bottom_px, self.screen_w, self.screen_h);
+        unsafe {
+            let fg = GetForegroundWindow();
+            let lbtn_down = (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0;
+            if !fg.0.is_null() && !lbtn_down && fg != self.hwnd && fg != self.dock_hwnd && !IsZoomed(fg).as_bool() {
+                let mut fr = windows::Win32::Foundation::RECT::default();
+                if GetWindowRect(fg, &mut fr).is_ok() {
+                    let fw = fr.right - fr.left;
+                    let fh = fr.bottom - fr.top;
+                    let is_fullscreen = fw >= self.screen_w && fh >= self.screen_h;
+                    let is_tiny = fw < 160 || fh < 80;
+                    if !is_fullscreen && !is_tiny && fr.top >= 0 && fr.top < bar_bottom_px {
+                        let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowPos(
+                            fg,
+                            HWND::default(),
+                            fr.left,
+                            bar_bottom_px,
+                            0,
+                            0,
+                            windows::Win32::UI::WindowsAndMessaging::SWP_NOSIZE
+                                | windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER
+                                | windows::Win32::UI::WindowsAndMessaging::SWP_NOACTIVATE,
+                        );
+                    }
+                }
+            }
+        }
+
         // Drain new Windows notifications -> built-in smoked-glass Toast
         let new_toasts = self.notifs.drain_new_toasts();
         let had_new_toasts = !new_toasts.is_empty();
@@ -681,7 +848,8 @@ impl BarApp {
         }
 
         let bar_dirty = self.render_inner(0.016);
-        if bar_dirty || self.popups.needs_anim() {
+        let dock_dirty = self.render_dock(0.016);
+        if bar_dirty || dock_dirty || self.popups.needs_anim() {
             self.ensure_anim();
         }
         if self.popups.kind != PopupKind::None {
@@ -705,9 +873,25 @@ impl BarApp {
         match self.popups.pending_action.clone() {
             PopupAction::ConfigChanged => {
                 self.popups.pending_action = PopupAction::None;
-                let total_h = self.cfg.bar_height + self.cfg.bar_padding_top;
+                let total_h = self.d2d.px(self.cfg.bar_height + self.cfg.bar_padding_top + 4);
                 taskbar_ctrl::update_appbar_height(self.hwnd, self.screen_w, total_h);
                 self.render();
+                let _ = self.render_dock(0.008);
+            }
+            PopupAction::DockModeChanged => {
+                self.popups.pending_action = PopupAction::None;
+                let want_top = !self.cfg.dock_mode;
+                self.cfg.align_taskbar_top = want_top;
+                let _ = self.cfg.save();
+                taskbar_ctrl::apply_taskbar_edge_and_restart(want_top, self.cfg.hide_native_taskbar);
+                let total_h = self.d2d.px(self.cfg.bar_height + self.cfg.bar_padding_top + 4);
+                taskbar_ctrl::register_appbar(self.hwnd, self.screen_w, total_h, APPBAR_CALLBACK);
+                if self.cfg.hide_native_taskbar {
+                    taskbar_ctrl::set_taskbar_autohide_state(true);
+                    taskbar_ctrl::hide_native_taskbar();
+                }
+                self.render();
+                let _ = self.render_dock(0.008);
             }
             PopupAction::ReloadConfig => {
                 self.popups.pending_action = PopupAction::None;
@@ -1082,7 +1266,7 @@ impl BarApp {
         let pad_x = self.cfg.bar_padding_x as f32;
         let r = self.cfg.pill_radius;
         let alpha = self.cfg.pill_alpha;
-        let hover_alpha = (alpha + 0.20).min(0.94);
+        let _hover_alpha = (alpha + 0.20).min(0.94);
         let hx = self.hover_x;
         let hy = self.hover_y;
 
@@ -1150,7 +1334,9 @@ impl BarApp {
         let pill_width_of = |id: &str| -> Option<f32> {
             match id {
                 "quick_launch" if self.cfg.modules.quick_launch => Some(32.0),
-                "taskbar" if self.cfg.modules.taskbar && tb_shown > 0 => Some(8.0 + tb_shown as f32 * 30.0),
+                "taskbar" if self.cfg.modules.taskbar && !self.cfg.dock_mode && tb_shown > 0 => {
+                    Some(8.0 + tb_shown as f32 * 30.0)
+                }
                 "clock" => clock_w,
                 "media" => media_w,
                 "cpu" if self.cfg.modules.cpu => Some(78.0),
@@ -1277,19 +1463,146 @@ impl BarApp {
         }
 
         self.d2d.render_layered(self.hwnd, 0, 0, self.screen_w, total_h_phys, |rt| {
-            let draw_pill = |rect: D2D_RECT_F, hov_t: f32| {
-                let a = alpha + (hover_alpha - alpha) * hov_t;
-                draw_rounded_box(rt, rect, r, rgba(18, 20, 28, a), None);
+            let immersive = self.cfg.immersive_bar;
+            let strip_ref = &self.glass_strip;
+            let scale_x = self.d2d.scale;
+
+            // Compute global average tone & unified light/dark polarity (with hysteresis)
+            // so adjacent capsules always share harmonious brightness and text polarity.
+            let (global_rgb, global_pol) = if immersive && !strip_ref.is_empty() {
+                let (mut gr, mut gg, mut gb) = (0.0f32, 0.0f32, 0.0f32);
+                for s in strip_ref {
+                    gr += s.0;
+                    gg += s.1;
+                    gb += s.2;
+                }
+                let n = strip_ref.len() as f32;
+                let g = (gr / n, gg / n, gb / n);
+                let g_lum = 0.299 * g.0 + 0.587 * g.1 + 0.114 * g.2;
+                let tgt_pol = if self.bar_light_polarity > 0.5 {
+                    if g_lum < 128.0 { 0.0 } else { 1.0 }
+                } else if g_lum > 154.0 {
+                    1.0
+                } else {
+                    0.0
+                };
+                let k = 1.0 - (-dt * 12.0).exp();
+                let dp = tgt_pol - self.bar_light_polarity;
+                self.bar_light_polarity += dp * k;
+                if dp.abs() > 0.008 {
+                    anim_dirty = true;
+                }
+                (g, self.bar_light_polarity.clamp(0.0, 1.0))
+            } else {
+                ((18.0, 20.0, 28.0), 0.0)
             };
 
             for (id, px, pw, hov_t) in &draw_list {
                 let rect = D2D_RECT_F { left: *px, top, right: *px + *pw, bottom };
                 new_pill_rects.push((id.clone(), rect));
-                draw_pill(rect, *hov_t);
+
+                // Compute per-pill frosted glass fill (65% local + 35% global for smooth harmony)
+                let (fg_col, fg_dim, fg_pow, pill_hov_bg, pill_act_bg, pill_act_bd) = if immersive && !strip_ref.is_empty() {
+                    let n = strip_ref.len() as f32;
+                    let i0 = ((*px * scale_x / self.screen_w as f32) * n).floor().clamp(0.0, n - 1.0) as usize;
+                    let i1 = (((*px + *pw) * scale_x / self.screen_w as f32) * n).ceil().clamp(0.0, n) as usize;
+                    let (mut sr, mut sg, mut sb, mut cnt) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+                    for s in &strip_ref[i0..i1.max(i0 + 1).min(strip_ref.len())] {
+                        sr += s.0;
+                        sg += s.1;
+                        sb += s.2;
+                        cnt += 1.0;
+                    }
+                    let loc = if cnt > 0.0 {
+                        (sr / cnt, sg / cnt, sb / cnt)
+                    } else {
+                        global_rgb
+                    };
+                    // Blend local hue with global average to eliminate harsh jumps between neighbors
+                    let tgt = (
+                        loc.0 * 0.55 + global_rgb.0 * 0.45,
+                        loc.1 * 0.55 + global_rgb.1 * 0.45,
+                        loc.2 * 0.55 + global_rgb.2 * 0.45,
+                    );
+                    let entry = self.pill_tints.entry(id.clone()).or_insert_with(|| {
+                        (tgt.0, tgt.1, tgt.2, global_pol)
+                    });
+                    let k = 1.0 - (-dt * 14.0).exp();
+                    let dr = tgt.0 - entry.0;
+                    let dg = tgt.1 - entry.1;
+                    let db = tgt.2 - entry.2;
+                    entry.0 += dr * k;
+                    entry.1 += dg * k;
+                    entry.2 += db * k;
+                    entry.3 = global_pol;
+                    if dr.abs() > 0.6 || dg.abs() > 0.6 || db.abs() > 0.6 {
+                        anim_dirty = true;
+                    }
+                    let (er, eg, eb, p) = (entry.0, entry.1, entry.2, entry.3);
+                    let lerp = |a: f32, b: f32| a + (b - a) * p;
+
+                    // Smoothly cross-fade between deep smoked glass (p=0) and light frosted quartz (p=1)
+                    let base_r = lerp(er * 0.58 + 14.0 * 0.42, er * 0.64 + 255.0 * 0.36);
+                    let base_g = lerp(eg * 0.58 + 16.0 * 0.42, eg * 0.64 + 255.0 * 0.36);
+                    let base_b = lerp(eb * 0.58 + 24.0 * 0.42, eb * 0.64 + 255.0 * 0.36);
+                    let fr = base_r.round().clamp(0.0, 255.0) as u8;
+                    let fg = base_g.round().clamp(0.0, 255.0) as u8;
+                    let fb = base_b.round().clamp(0.0, 255.0) as u8;
+                    let fill_a = lerp(0.66, 0.64) + 0.16 * *hov_t;
+                    let rim_a = lerp(0.18 + 0.10 * *hov_t, 0.72);
+                    let rim_w = lerp(0.9, 1.0);
+                    let sheen_a = lerp(0.14, 0.42);
+                    draw_rounded_box(
+                        rt,
+                        rect,
+                        r,
+                        rgba(fr, fg, fb, fill_a.min(0.88)),
+                        Some((rgba(255, 255, 255, rim_a), rim_w)),
+                    );
+                    let sheen_r = D2D_RECT_F {
+                        left: rect.left + r * 0.55,
+                        top: rect.top + 1.2,
+                        right: rect.right - r * 0.55,
+                        bottom: rect.top + 2.3,
+                    };
+                    if sheen_r.right > sheen_r.left {
+                        draw_rounded_box(rt, sheen_r, 0.55, rgba(255, 255, 255, sheen_a), None);
+                    }
+                    let fg_r = lerp(245.0, 22.0).round() as u8;
+                    let fg_g = lerp(247.0, 24.0).round() as u8;
+                    let fg_b = lerp(252.0, 34.0).round() as u8;
+                    let fd_r = lerp(245.0, 32.0).round() as u8;
+                    let fd_g = lerp(247.0, 36.0).round() as u8;
+                    let fd_b = lerp(252.0, 48.0).round() as u8;
+                    let fp_r = lerp(255.0, 210.0).round() as u8;
+                    let fp_g = lerp(154.0, 48.0).round() as u8;
+                    let fp_b = lerp(162.0, 68.0).round() as u8;
+                    let hv_c = lerp(255.0, 0.0).round() as u8;
+                    let hv_a = lerp(0.15, 0.08);
+                    (
+                        rgba(fg_r, fg_g, fg_b, 0.96),
+                        rgba(fd_r, fd_g, fd_b, lerp(0.82, 0.76)),
+                        rgba(fp_r, fp_g, fp_b, 0.96),
+                        rgba(hv_c, hv_c, hv_c, hv_a),
+                        rgba(255, 255, 255, lerp(0.24, 0.55)),
+                        rgba(255, 255, 255, lerp(0.42, 0.85)),
+                    )
+                } else {
+                    let a = alpha + ((alpha + 0.20).min(0.94) - alpha) * *hov_t;
+                    draw_rounded_box(rt, rect, r, rgba(18, 20, 28, a), None);
+                    (
+                        rgba(245, 247, 250, 0.96),
+                        rgba(245, 247, 250, 0.85),
+                        rgba(255, 154, 162, 0.98),
+                        rgba(255, 255, 255, 0.14),
+                        rgba(255, 255, 255, 0.24),
+                        rgba(255, 255, 255, 0.42),
+                    )
+                };
 
                 match id.as_str() {
                     "quick_launch" => {
-                        draw_text(rt, "\u{f002}", &fmt_icon, rect, rgba(245, 247, 250, 0.96));
+                        draw_text(rt, "\u{f002}", &fmt_icon, rect, fg_col);
                         new_hits.push(BarHit { rect, id: "quick_launch".into(), tooltip: String::new() });
                     }
                     "taskbar" => {
@@ -1297,9 +1610,9 @@ impl BarApp {
                             let ax = rect.left + 4.0 + i as f32 * 30.0;
                             let ar = D2D_RECT_F { left: ax, top: top + 3.0, right: ax + 26.0, bottom: bottom - 3.0 };
                             if app.is_foreground {
-                                draw_rounded_box(rt, ar, 7.0, rgba(255, 255, 255, 0.24), Some((rgba(255, 255, 255, 0.42), 1.0)));
+                                draw_rounded_box(rt, ar, 7.0, pill_act_bg, Some((pill_act_bd, 1.0)));
                             } else if rect_contains(ar, hx, hy) {
-                                draw_rounded_box(rt, ar, 7.0, rgba(255, 255, 255, 0.14), None);
+                                draw_rounded_box(rt, ar, 7.0, pill_hov_bg, None);
                             }
                             if let Some(ref icon) = app.icon {
                                 let ix = ar.left + 4.0;
@@ -1310,7 +1623,7 @@ impl BarApp {
                                     D2D_RECT_F { left: ix, top: iy, right: ix + 18.0, bottom: iy + 18.0 },
                                 );
                             } else {
-                                draw_text(rt, &app.short_label, &fmt_ui, ar, if app.is_minimized { rgba(245, 247, 250, 0.55) } else { rgba(245, 247, 250, 0.96) });
+                                draw_text(rt, &app.short_label, &fmt_ui, ar, if app.is_minimized { fg_dim } else { fg_col });
                             }
                             new_hits.push(BarHit { rect: ar, id: format!("app:{}", app.hwnd), tooltip: String::new() });
                         }
@@ -1321,10 +1634,10 @@ impl BarApp {
                             &clock_str,
                             &fmt_mono,
                             D2D_RECT_F { left: rect.left + 8.0, top, right: rect.right - 8.0 - clock_extra, bottom },
-                            rgba(245, 247, 250, 0.98),
+                            fg_col,
                         );
                         if !today_rems.is_empty() {
-                            draw_circle(rt, rect.right - 12.0, (top + bottom) * 0.5, 3.5, rgba(255, 154, 162, 1.0));
+                            draw_circle(rt, rect.right - 12.0, (top + bottom) * 0.5, 3.5, rgba(255, 110, 125, 1.0));
                         }
                         let tip = if today_rems.is_empty() {
                             String::new()
@@ -1339,11 +1652,11 @@ impl BarApp {
                         new_hits.push(BarHit { rect, id: "clock".into(), tooltip: tip });
                     }
                     "power" => {
-                        draw_text(rt, "\u{f011}", &fmt_icon, rect, rgba(255, 154, 162, 0.98));
+                        draw_text(rt, "\u{f011}", &fmt_icon, rect, fg_pow);
                         new_hits.push(BarHit { rect, id: "power".into(), tooltip: String::new() });
                     }
                     "notifications" => {
-                        draw_text(rt, "\u{f0f3}", &fmt_icon, rect, rgba(245, 247, 250, 0.96));
+                        draw_text(rt, "\u{f0f3}", &fmt_icon, rect, fg_col);
                         new_hits.push(BarHit { rect, id: "notifications".into(), tooltip: String::new() });
                     }
                     "systray" => {
@@ -1354,7 +1667,7 @@ impl BarApp {
                             if self.tray_expanded { "\u{f105}" } else { "\u{f104}" },
                             &fmt_icon,
                             toggle_r,
-                            rgba(245, 247, 250, 0.85),
+                            fg_dim,
                         );
                         new_hits.push(BarHit { rect: toggle_r, id: "systray_toggle".into(), tooltip: String::new() });
                         for (i, t) in visible_tray.iter().enumerate() {
@@ -1364,7 +1677,7 @@ impl BarApp {
                             }
                             let ir = D2D_RECT_F { left: ix, top: top + 3.0, right: ix + 22.0, bottom: bottom - 3.0 };
                             if rect_contains(ir, hx, hy) {
-                                draw_rounded_box(rt, ir, 6.0, rgba(255, 255, 255, 0.16), None);
+                                draw_rounded_box(rt, ir, 6.0, pill_hov_bg, None);
                             }
                             if let Some(ref icon) = t.icon {
                                 let cy = (top + bottom) * 0.5;
@@ -1375,7 +1688,7 @@ impl BarApp {
                                 );
                             } else {
                                 let tag: String = t.name.chars().take(1).collect();
-                                draw_text(rt, &tag, &fmt_ui, ir, rgba(245, 247, 250, 0.92));
+                                draw_text(rt, &tag, &fmt_ui, ir, fg_col);
                             }
                             new_hits.push(BarHit {
                                 rect: ir,
@@ -1385,19 +1698,19 @@ impl BarApp {
                         }
                     }
                     "volume" => {
-                        draw_text(rt, &vol_str, &fmt_mono, rect, rgba(245, 247, 250, 0.96));
+                        draw_text(rt, &vol_str, &fmt_mono, rect, fg_col);
                         new_hits.push(BarHit { rect, id: "volume".into(), tooltip: String::new() });
                     }
                     "language" => {
-                        draw_text(rt, self.ime, &fmt_ui, rect, rgba(245, 247, 250, 0.96));
+                        draw_text(rt, self.ime, &fmt_ui, rect, fg_col);
                         new_hits.push(BarHit { rect, id: "language".into(), tooltip: String::new() });
                     }
                     "memory" => {
-                        draw_text(rt, &mem_str, &fmt_mono, rect, rgba(245, 247, 250, 0.96));
+                        draw_text(rt, &mem_str, &fmt_mono, rect, fg_col);
                         new_hits.push(BarHit { rect, id: "memory".into(), tooltip: String::new() });
                     }
                     "cpu" => {
-                        draw_text(rt, &cpu_str, &fmt_mono, rect, rgba(245, 247, 250, 0.96));
+                        draw_text(rt, &cpu_str, &fmt_mono, rect, fg_col);
                         new_hits.push(BarHit { rect, id: "cpu".into(), tooltip: String::new() });
                     }
                     "media" => {
@@ -1415,16 +1728,16 @@ impl BarApp {
                             );
                         }
                         let title_r = D2D_RECT_F { left: rect.left + 10.0 + media_cover_extra, top, right: rect.right - 68.0, bottom };
-                        draw_text(rt, &title_short, &fmt_ui, title_r, rgba(245, 247, 250, 0.96));
+                        draw_text(rt, &title_short, &fmt_ui, title_r, fg_col);
                         let media_hit_r = D2D_RECT_F { left: rect.left, top, right: rect.right - 68.0, bottom };
                         new_hits.push(BarHit { rect: media_hit_r, id: "media".into(), tooltip: String::new() });
 
                         let p_r = D2D_RECT_F { left: rect.right - 66.0, top, right: rect.right - 46.0, bottom };
                         let t_r = D2D_RECT_F { left: rect.right - 46.0, top, right: rect.right - 26.0, bottom };
                         let n_r = D2D_RECT_F { left: rect.right - 26.0, top, right: rect.right - 6.0, bottom };
-                        draw_text(rt, "\u{f048}", &fmt_icon, p_r, rgba(245, 247, 250, 0.92));
-                        draw_text(rt, if ms.is_playing { "\u{f04c}" } else { "\u{f04b}" }, &fmt_icon, t_r, rgba(245, 247, 250, 0.98));
-                        draw_text(rt, "\u{f051}", &fmt_icon, n_r, rgba(245, 247, 250, 0.92));
+                        draw_text(rt, "\u{f048}", &fmt_icon, p_r, fg_dim);
+                        draw_text(rt, if ms.is_playing { "\u{f04c}" } else { "\u{f04b}" }, &fmt_icon, t_r, fg_col);
+                        draw_text(rt, "\u{f051}", &fmt_icon, n_r, fg_dim);
                         new_hits.push(BarHit { rect: p_r, id: "media_prev".into(), tooltip: String::new() });
                         new_hits.push(BarHit { rect: t_r, id: "media_play".into(), tooltip: String::new() });
                         new_hits.push(BarHit { rect: n_r, id: "media_next".into(), tooltip: String::new() });
@@ -1440,4 +1753,323 @@ impl BarApp {
         self.hits = new_hits;
         anim_dirty
     }
+
+    fn dock_foreground_obstructs(&self) -> bool {
+        unsafe {
+            let fg = GetForegroundWindow();
+            if fg.0.is_null() || fg == self.hwnd || fg == self.dock_hwnd || fg == self.popups.hwnd {
+                return false;
+            }
+            let mut cls = [0u16; 64];
+            let n = GetClassNameW(fg, &mut cls);
+            if n > 0 {
+                let name = String::from_utf16_lossy(&cls[..n as usize]);
+                if matches!(name.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") {
+                    return false;
+                }
+            }
+            if IsZoomed(fg).as_bool() {
+                return true;
+            }
+            let mut rc = windows::Win32::Foundation::RECT::default();
+            if GetWindowRect(fg, &mut rc).is_ok() {
+                let dock_zone_top = self.screen_h - self.d2d.px(88);
+                return rc.bottom > dock_zone_top && rc.top < self.screen_h;
+            }
+            false
+        }
+    }
+
+    fn update_glass_strip(&mut self) {
+        if !self.cfg.immersive_bar {
+            return;
+        }
+        let bar_bottom_px = self.d2d.px(self.cfg.bar_height + self.cfg.bar_padding_top + 2);
+        let sample_y = (bar_bottom_px + 4).clamp(0, (self.screen_h - 16).max(0));
+        let strip = sample_blurred_strip(self.screen_w, sample_y);
+        if strip.is_empty() {
+            return;
+        }
+        let mut changed = self.glass_strip.len() != strip.len();
+        if !changed {
+            for (cur, tgt) in self.glass_strip.iter().zip(strip.iter()) {
+                if (cur.0 - tgt.0).abs() > 2.0
+                    || (cur.1 - tgt.1).abs() > 2.0
+                    || (cur.2 - tgt.2).abs() > 2.0
+                {
+                    changed = true;
+                    break;
+                }
+            }
+        }
+        if changed {
+            self.glass_strip = strip;
+            self.ensure_anim();
+        }
+    }
+
+    fn check_dock_auto_hide(&mut self) {
+        if !self.cfg.dock_mode || !self.cfg.modules.taskbar || self.apps.is_empty() {
+            return;
+        }
+        let obstructed = self.dock_foreground_obstructs();
+        let mut pt = POINT::default();
+        let at_bottom_edge = unsafe {
+            GetCursorPos(&mut pt).is_ok() && pt.y >= self.screen_h - 6
+        };
+        let hovering = self.dock_tracking;
+        let grace_active = self
+            .dock_leave_at
+            .map(|t| t.elapsed() < Duration::from_millis(260))
+            .unwrap_or(false);
+
+        let should_show = if !obstructed {
+            true
+        } else {
+            at_bottom_edge || hovering || grace_active
+        };
+
+        let target = if should_show { 0.0 } else { 1.0 };
+        if (self.dock_hide_spring.target - target).abs() > 0.01 {
+            self.dock_revealed = should_show;
+            self.dock_hide_spring.set_target(target);
+            self.ensure_anim();
+        }
+    }
+
+    /// Render the floating macOS-style bottom smoked-glass Dock when `cfg.dock_mode` is enabled.
+    fn render_dock(&mut self, dt: f32) -> bool {
+        if !self.cfg.dock_mode || !self.cfg.modules.taskbar || self.apps.is_empty() {
+            unsafe {
+                let _ = ShowWindow(self.dock_hwnd, SW_HIDE);
+            }
+            self.dock_hits.clear();
+            return false;
+        }
+
+        let mut anim_dirty = self.dock_hide_spring.step(dt, 0.004);
+        let hide_p = self.dock_hide_spring.value.clamp(0.0, 1.0);
+        if hide_p >= 0.99 {
+            unsafe {
+                let _ = ShowWindow(self.dock_hwnd, SW_HIDE);
+            }
+            self.dock_hits.clear();
+            return anim_dirty;
+        }
+
+        let shown = self.apps.len().min(16);
+        let base_slot = 54.0f32;
+        let pad_x = 14.0f32;
+        let dock_w_dip = pad_x * 2.0 + shown as f32 * base_slot;
+        let dock_h_dip = 100.0f32;
+        let pill_top = 36.0f32;
+        let pill_bot = 96.0f32;
+
+        let dock_w_phys = self.d2d.px(dock_w_dip.ceil() as i32);
+        let dock_h_phys = self.d2d.px(dock_h_dip.ceil() as i32);
+        let x = (self.screen_w - dock_w_phys) / 2;
+        let rest_y = self.screen_h - dock_h_phys - self.d2d.px(8);
+        let slide_off = (hide_p * (dock_h_phys + self.d2d.px(16)) as f32).round() as i32;
+        let y = rest_y + slide_off;
+
+        unsafe {
+            let _ = ShowWindow(self.dock_hwnd, SW_SHOWNOACTIVATE);
+        }
+
+        let mut scales = Vec::with_capacity(shown);
+        let hx = self.dock_hover_x;
+        let hy = self.dock_hover_y;
+        let hovering_dock = hx >= 0.0 && hy >= 0.0 && hx <= dock_w_dip && hy <= dock_h_dip;
+
+        for (i, app) in self.apps.iter().take(shown).enumerate() {
+            let center_x = pad_x + i as f32 * base_slot + base_slot * 0.5;
+            let target_scale = if hovering_dock {
+                let dist = (hx - center_x).abs();
+                // Tight macOS Gaussian curve: center pops big (1.30x), immediate neighbors nudge subtly (1.06x)
+                let sigma = 30.0f32;
+                let bell = (-(dist * dist) / (2.0 * sigma * sigma)).exp();
+                1.0 + 0.30 * bell
+            } else {
+                1.0
+            };
+            let sp = self
+                .dock_scales
+                .entry(app.hwnd)
+                .or_insert_with(|| Spring::new(1.0, 960.0, 0.90));
+            sp.set_target(target_scale);
+            if sp.step(dt, 0.004) {
+                anim_dirty = true;
+            }
+            scales.push(sp.value.clamp(0.95, 1.34));
+        }
+
+        let alpha = self.cfg.pill_alpha;
+        let master_alpha = ((1.0 - hide_p * 0.35) * 255.0).round().clamp(1.0, 255.0) as u8;
+        let fmt_ui = self.d2d.make_format("Microsoft YaHei UI", 16.0, FontWeight::Medium, TextAlign::Center, false);
+        let mut new_hits = Vec::with_capacity(shown);
+
+        self.d2d.render_layered_alpha(self.dock_hwnd, x, y, dock_w_phys, dock_h_phys, master_alpha, |rt| {
+            // Frosted macOS-style rounded glass shelf
+            draw_rounded_box(
+                rt,
+                D2D_RECT_F { left: 1.0, top: pill_top, right: dock_w_dip - 1.0, bottom: pill_bot },
+                18.0,
+                rgba(22, 24, 34, (alpha + 0.14).min(0.84)),
+                Some((rgba(255, 255, 255, 0.14), 1.0)),
+            );
+
+            for (i, app) in self.apps.iter().take(shown).enumerate() {
+                let s = scales[i];
+                let slot_left = pad_x + i as f32 * base_slot;
+                let center_x = slot_left + base_slot * 0.5;
+                let icon_sz = 40.0 * s;
+                // Anchor icon near bottom of pill so magnification rises gracefully above the shelf
+                let icon_bot = pill_bot - 11.0 - (s - 1.0) * 14.0;
+                let ir = D2D_RECT_F {
+                    left: center_x - icon_sz * 0.5,
+                    top: icon_bot - icon_sz,
+                    right: center_x + icon_sz * 0.5,
+                    bottom: icon_bot,
+                };
+                let hit_r = D2D_RECT_F {
+                    left: slot_left,
+                    top: 0.0,
+                    right: slot_left + base_slot,
+                    bottom: dock_h_dip,
+                };
+
+                if let Some(ref icon) = app.icon {
+                    draw_bgra_image(rt, icon, ir);
+                } else {
+                    draw_rounded_box(rt, ir, 10.0, rgba(255, 255, 255, 0.16), None);
+                    draw_text(
+                        rt,
+                        &app.short_label,
+                        &fmt_ui,
+                        ir,
+                        if app.is_minimized { rgba(245, 247, 250, 0.55) } else { rgba(245, 247, 250, 0.96) },
+                    );
+                }
+
+                // Classic macOS indicator dot centered neatly beneath each running app
+                let dot_r = if app.is_foreground { 2.6 } else { 1.8 };
+                let dot_col = if app.is_foreground {
+                    rgba(255, 255, 255, 0.96)
+                } else if app.is_minimized {
+                    rgba(245, 247, 250, 0.35)
+                } else {
+                    rgba(245, 247, 250, 0.65)
+                };
+                draw_circle(rt, center_x, pill_bot - 5.5, dot_r, dot_col);
+
+                new_hits.push(BarHit {
+                    rect: hit_r,
+                    id: format!("app:{}", app.hwnd),
+                    tooltip: String::new(),
+                });
+            }
+        });
+
+        self.dock_hits = new_hits;
+        anim_dirty
+    }
+}
+
+/// Sample a horizontal desktop strip just below the top bar, downscale to 64 buckets,
+/// apply 3-pass Gaussian-like blur + saturation boost (1.75x) for crisp per-pill liquid glass.
+fn sample_blurred_strip(screen_w: i32, sample_y: i32) -> Vec<(f32, f32, f32)> {
+    use windows::Win32::Graphics::Gdi::{
+        CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
+        ReleaseDC, SelectObject, SetStretchBltMode, StretchBlt, BITMAPINFO, BITMAPINFOHEADER,
+        BI_RGB, DIB_RGB_COLORS, HALFTONE, SRCCOPY,
+    };
+    const W: usize = 64;
+    const H: usize = 4;
+    let mut raw = vec![0u8; W * H * 4];
+    unsafe {
+        let src_dc = GetDC(HWND::default());
+        if src_dc.0.is_null() {
+            return Vec::new();
+        }
+        let mem_dc = CreateCompatibleDC(src_dc);
+        let bmp = CreateCompatibleBitmap(src_dc, W as i32, H as i32);
+        let old = SelectObject(mem_dc, bmp);
+        let _ = SetStretchBltMode(mem_dc, HALFTONE);
+        let _ = StretchBlt(
+            mem_dc,
+            0,
+            0,
+            W as i32,
+            H as i32,
+            src_dc,
+            0,
+            sample_y,
+            screen_w.max(1),
+            16,
+            SRCCOPY,
+        );
+        let mut bi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: W as i32,
+                biHeight: -(H as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let _ = GetDIBits(
+            mem_dc,
+            bmp,
+            0,
+            H as u32,
+            Some(raw.as_mut_ptr() as *mut _),
+            &mut bi,
+            DIB_RGB_COLORS,
+        );
+        let _ = SelectObject(mem_dc, old);
+        let _ = DeleteObject(bmp);
+        let _ = DeleteDC(mem_dc);
+        let _ = ReleaseDC(HWND::default(), src_dc);
+    }
+
+    let mut row = vec![(0.0f32, 0.0f32, 0.0f32); W];
+    for x in 0..W {
+        let (mut sr, mut sg, mut sb) = (0.0f32, 0.0f32, 0.0f32);
+        for y in 0..H {
+            let idx = (y * W + x) * 4;
+            sb += raw[idx] as f32;
+            sg += raw[idx + 1] as f32;
+            sr += raw[idx + 2] as f32;
+        }
+        row[x] = (sr / H as f32, sg / H as f32, sb / H as f32);
+    }
+
+    // 8-pass wide separable horizontal box blur (silky smooth across adjacent capsules)
+    for _ in 0..8 {
+        let mut next = row.clone();
+        for x in 0..W {
+            let l = row[x.saturating_sub(1)];
+            let c = row[x];
+            let r = row[(x + 1).min(W - 1)];
+            next[x] = (
+                (l.0 + c.0 * 2.0 + r.0) * 0.25,
+                (l.1 + c.1 * 2.0 + r.1) * 0.25,
+                (l.2 + c.2 * 2.0 + r.2) * 0.25,
+            );
+        }
+        row = next;
+    }
+
+    // Saturation boost (1.75x) so pastel/colorful wallpapers glow like frosted quartz
+    for px in &mut row {
+        let lum = 0.299 * px.0 + 0.587 * px.1 + 0.114 * px.2;
+        let sat = 1.75;
+        px.0 = (lum + (px.0 - lum) * sat).clamp(0.0, 255.0);
+        px.1 = (lum + (px.1 - lum) * sat).clamp(0.0, 255.0);
+        px.2 = (lum + (px.2 - lum) * sat).clamp(0.0, 255.0);
+    }
+    row
 }

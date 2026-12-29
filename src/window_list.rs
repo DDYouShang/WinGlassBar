@@ -29,6 +29,7 @@ pub struct TaskbarApp {
 }
 
 static ICON_CACHE: OnceLock<Mutex<HashMap<isize, Option<BgraImage>>>> = OnceLock::new();
+static WINDOW_ORDER: OnceLock<Mutex<Vec<isize>>> = OnceLock::new();
 
 fn get_process_exe_path(hwnd: HWND) -> Option<String> {
     unsafe {
@@ -66,41 +67,81 @@ fn extract_window_icon(hwnd: HWND) -> Option<BgraImage> {
     }
 
     let mut img: Option<BgraImage> = None;
-    unsafe {
-        for kind in [ICON_SMALL2, ICON_SMALL, ICON_BIG] {
-            let mut res: usize = 0;
-            let ok = SendMessageTimeoutW(
-                hwnd,
-                WM_GETICON,
-                WPARAM(kind as usize),
-                LPARAM(0),
-                SMTO_ABORTIFHUNG,
-                40,
-                Some(&mut res),
+
+    // 1. Prefer high-res native .exe icon (128x128) via PrivateExtractIconsW so Dock icons are razor sharp!
+    if let Some(exe) = get_process_exe_path(hwnd) {
+        let wide: Vec<u16> = exe.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            let mut path_buf = [0u16; 260];
+            let copy_len = wide.len().min(259);
+            path_buf[..copy_len].copy_from_slice(&wide[..copy_len]);
+            let mut hicon = HICON::default();
+            let mut icon_id: u32 = 0;
+            let extracted = windows::Win32::UI::WindowsAndMessaging::PrivateExtractIconsW(
+                &path_buf,
+                0,
+                128,
+                128,
+                Some(std::slice::from_mut(&mut hicon)),
+                Some(&mut icon_id),
+                0,
             );
-            if ok.0 != 0 && res != 0 {
-                img = hicon_to_bgra(HICON(res as *mut _), 24);
-                if img.is_some() {
-                    break;
+            if extracted > 0 && !hicon.0.is_null() {
+                img = hicon_to_bgra(hicon, 128);
+                let _ = windows::Win32::UI::WindowsAndMessaging::DestroyIcon(hicon);
+            }
+            if img.is_none() {
+                let mut large = HICON::default();
+                let count = windows::Win32::UI::Shell::ExtractIconExW(
+                    windows::core::PCWSTR(wide.as_ptr()),
+                    0,
+                    Some(&mut large),
+                    None,
+                    1,
+                );
+                if count > 0 && !large.0.is_null() {
+                    img = hicon_to_bgra(large, 96);
+                    let _ = windows::Win32::UI::WindowsAndMessaging::DestroyIcon(large);
                 }
             }
         }
         if img.is_none() {
-            let cls_icon = GetClassLongPtrW(hwnd, GCLP_HICONSM);
-            let cls_icon = if cls_icon == 0 {
-                GetClassLongPtrW(hwnd, GCLP_HICON)
-            } else {
-                cls_icon
-            };
-            if cls_icon != 0 {
-                img = hicon_to_bgra(HICON(cls_icon as *mut _), 24);
-            }
+            img = file_path_icon_bgra(&exe, 96);
         }
     }
 
+    // 2. Fallback to window ICON_BIG -> GCLP_HICON -> ICON_SMALL2 -> ICON_SMALL
     if img.is_none() {
-        if let Some(exe) = get_process_exe_path(hwnd) {
-            img = file_path_icon_bgra(&exe, 24);
+        unsafe {
+            for kind in [ICON_BIG, ICON_SMALL2, ICON_SMALL] {
+                let mut res: usize = 0;
+                let ok = SendMessageTimeoutW(
+                    hwnd,
+                    WM_GETICON,
+                    WPARAM(kind as usize),
+                    LPARAM(0),
+                    SMTO_ABORTIFHUNG,
+                    40,
+                    Some(&mut res),
+                );
+                if ok.0 != 0 && res != 0 {
+                    img = hicon_to_bgra(HICON(res as *mut _), 96);
+                    if img.is_some() {
+                        break;
+                    }
+                }
+            }
+            if img.is_none() {
+                let cls_icon = GetClassLongPtrW(hwnd, GCLP_HICON);
+                let cls_icon = if cls_icon == 0 {
+                    GetClassLongPtrW(hwnd, GCLP_HICONSM)
+                } else {
+                    cls_icon
+                };
+                if cls_icon != 0 {
+                    img = hicon_to_bgra(HICON(cls_icon as *mut _), 96);
+                }
+            }
         }
     }
 
@@ -189,6 +230,26 @@ pub fn list_taskbar_apps(self_hwnd: HWND) -> Vec<TaskbarApp> {
             items: Vec::new(),
         };
         let _ = EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut Ctx as isize));
+
+        // Maintain stable open order (like native macOS Dock / Windows taskbar) instead of Z-order
+        let order_lock = WINDOW_ORDER.get_or_init(|| Mutex::new(Vec::new()));
+        if let Ok(mut order) = order_lock.lock() {
+            let live: std::collections::HashSet<isize> =
+                ctx.items.iter().map(|it| it.hwnd).collect();
+            order.retain(|h| live.contains(h));
+            for it in &ctx.items {
+                if !order.contains(&it.hwnd) {
+                    order.push(it.hwnd);
+                }
+            }
+            ctx.items.sort_by_key(|it| {
+                order
+                    .iter()
+                    .position(|h| *h == it.hwnd)
+                    .unwrap_or(usize::MAX)
+            });
+        }
+
         ctx.items
     }
 }
@@ -198,13 +259,49 @@ pub fn toggle_window(hwnd_raw: isize) {
         let hwnd = HWND(hwnd_raw as *mut _);
         let fg = GetForegroundWindow();
         if IsIconic(hwnd).as_bool() {
-            let _ = ShowWindow(hwnd, SW_RESTORE);
-            let _ = SetForegroundWindow(hwnd);
+            force_foreground(hwnd, true);
         } else if fg == hwnd {
             let _ = ShowWindow(hwnd, SW_MINIMIZE);
         } else {
-            let _ = SetForegroundWindow(hwnd);
+            force_foreground(hwnd, false);
         }
+    }
+}
+
+/// Bypass Windows `SetForegroundWindow` focus lock cleanly (like Alt+Tab / native taskbar)
+/// so WeGame, QQ, games, and background apps always jump to the foreground on a single click.
+unsafe fn force_foreground(hwnd: HWND, restore: bool) {
+    let mut target_pid: u32 = 0;
+    let target_tid = GetWindowThreadProcessId(hwnd, Some(&mut target_pid));
+    if target_pid != 0 {
+        let _ = windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(target_pid);
+    }
+
+    let fg = GetForegroundWindow();
+    let fg_tid = if !fg.0.is_null() {
+        GetWindowThreadProcessId(fg, None)
+    } else {
+        0
+    };
+    let cur_tid = windows::Win32::System::Threading::GetCurrentThreadId();
+
+    let attached_fg = fg_tid != 0 && fg_tid != cur_tid
+        && windows::Win32::System::Threading::AttachThreadInput(cur_tid, fg_tid, true).as_bool();
+    let attached_target = target_tid != 0 && target_tid != cur_tid && target_tid != fg_tid
+        && windows::Win32::System::Threading::AttachThreadInput(cur_tid, target_tid, true).as_bool();
+
+    if restore || IsIconic(hwnd).as_bool() {
+        let _ = ShowWindow(hwnd, SW_RESTORE);
+    }
+    let _ = windows::Win32::UI::WindowsAndMessaging::BringWindowToTop(hwnd);
+    let _ = SetForegroundWindow(hwnd);
+    windows::Win32::UI::WindowsAndMessaging::SwitchToThisWindow(hwnd, true);
+
+    if attached_target {
+        let _ = windows::Win32::System::Threading::AttachThreadInput(cur_tid, target_tid, false);
+    }
+    if attached_fg {
+        let _ = windows::Win32::System::Threading::AttachThreadInput(cur_tid, fg_tid, false);
     }
 }
 

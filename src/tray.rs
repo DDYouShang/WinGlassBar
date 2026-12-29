@@ -9,12 +9,13 @@ use windows::Win32::System::Threading::{
     PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    FindWindowExW, GetCursorPos, GetMessageW, GetWindowThreadProcessId, IsWindow, PostMessageW,
-    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SendMessageW, SendNotifyMessageW,
-    SetPropW, SetTimer, SetWindowPos, TranslateMessage, HICON, HWND_BROADCAST, HWND_TOPMOST, MSG,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, WM_ACTIVATEAPP, WM_CLOSE, WM_COMMAND, WM_COPYDATA,
-    WM_DESTROY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_RBUTTONDOWN,
+    AllowSetForegroundWindow, ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW,
+    DestroyWindow, DispatchMessageW, FindWindowExW, GetCursorPos, GetMessageW,
+    GetWindowThreadProcessId, IsWindow, PostMessageW, PostQuitMessage, RegisterClassW,
+    RegisterWindowMessageW, SendMessageW, SendNotifyMessageW, SetPropW, SetTimer, SetWindowPos,
+    TranslateMessage, HICON, HWND_BROADCAST, HWND_TOPMOST, MSG, MSGFLT_ALLOW, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, WM_ACTIVATEAPP, WM_CLOSE, WM_COMMAND, WM_COPYDATA, WM_DESTROY,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_RBUTTONDOWN,
     WM_RBUTTONUP, WM_TIMER, WM_USER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
@@ -101,6 +102,7 @@ pub struct TrayAppItem {
 #[derive(Clone, Copy)]
 pub enum TrayClick {
     Left,
+    DoubleLeft,
     Right,
     Middle,
 }
@@ -291,7 +293,10 @@ unsafe extern "system" fn tray_monitor_wnd_proc(
                         if (nid.u_flags & NIF_MESSAGE) != 0 && nid.u_callback_message != 0 {
                             existing.callback_msg = nid.u_callback_message;
                         }
-                        if td.message_type == NIM_SETVERSION {
+                        if td.message_type == NIM_SETVERSION
+                            || nid.u_version_or_timeout == 3
+                            || nid.u_version_or_timeout == 4
+                        {
                             existing.version = nid.u_version_or_timeout;
                         }
                         if !first_line_tip.is_empty() {
@@ -334,7 +339,10 @@ unsafe extern "system" fn tray_monitor_wnd_proc(
                             } else {
                                 0
                             },
-                            version: if td.message_type == NIM_SETVERSION {
+                            version: if td.message_type == NIM_SETVERSION
+                                || nid.u_version_or_timeout == 3
+                                || nid.u_version_or_timeout == 4
+                            {
                                 nid.u_version_or_timeout
                             } else {
                                 0
@@ -399,6 +407,12 @@ pub fn start_tray_monitor() {
         ) else {
             return;
         };
+
+        // Allow lower-integrity (non-admin) apps to send tray NIM_* messages via WM_COPYDATA
+        // when WinGlassBar runs elevated as Administrator.
+        let _ = ChangeWindowMessageFilterEx(hwnd, WM_COPYDATA, MSGFLT_ALLOW, None);
+        let _ = ChangeWindowMessageFilterEx(hwnd, 0x0049, MSGFLT_ALLOW, None); // WM_COPYGLOBALDATA
+        let _ = ChangeWindowMessageFilterEx(hwnd, tb_msg, MSGFLT_ALLOW, None);
 
         let _ = SetPropW(
             hwnd,
@@ -487,7 +501,20 @@ pub fn send_tray_click(item: &TrayAppItem, click: TrayClick) {
                 send_notify(item, NIN_SELECT);
             }
         }
+        TrayClick::DoubleLeft => {
+            send_notify(item, WM_LBUTTONDOWN);
+            send_notify(item, WM_LBUTTONUP);
+            send_notify(item, WM_LBUTTONDBLCLK);
+            send_notify(item, WM_LBUTTONUP);
+            if item.version >= 3 {
+                send_notify(item, NIN_SELECT);
+            }
+        }
         TrayClick::Right => {
+            unsafe {
+                let hwnd = HWND(item.hwnd as *mut _);
+                let _ = windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(hwnd);
+            }
             send_notify(item, WM_RBUTTONDOWN);
             send_notify(item, WM_RBUTTONUP);
             if item.version >= 3 {
