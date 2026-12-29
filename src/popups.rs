@@ -30,9 +30,9 @@ use crate::d2d::{
     rgba, D2DContext, FontWeight, TextAlign,
 };
 use crate::launcher::{
-    filter_apps_for_tab, get_app_icon, has_frequent, has_pinned, hide_app, is_pinned, launch_app,
-    launch_app_admin, open_app_location, open_uninstall_apps, remove_from_frequent, toggle_pin,
-    AppEntry, LauncherTab,
+    filter_apps_for_tab, get_app_icon_cached, has_frequent, has_pinned, hide_app, is_pinned,
+    launch_app, launch_app_admin, open_app_location, open_uninstall_apps, preload_app_icons_async,
+    remove_from_frequent, toggle_pin, AppEntry, LauncherTab,
 };
 use crate::media::MediaService;
 use crate::notifications::{NotifItem, NotificationService};
@@ -143,6 +143,11 @@ pub struct PopupManager {
     cal_month_slide: Spring,
     cal_anim_dirty: bool,
     rem_caret_t0: Instant,
+    last_move_redraw: Instant,
+    ql_cached_list: Vec<AppEntry>,
+    ql_cache_tab: LauncherTab,
+    ql_cache_query: String,
+    ql_cache_dirty: bool,
     // Toast stack
     pub toasts: Vec<ActiveToast>,
     pub pending_action: PopupAction,
@@ -298,7 +303,10 @@ unsafe extern "system" fn popup_wnd_proc(
                     }
                 }
             }
-            trigger_redraw();
+            if pm.last_move_redraw.elapsed() >= Duration::from_millis(8) {
+                pm.last_move_redraw = Instant::now();
+                trigger_redraw();
+            }
             return LRESULT(0);
         }
         WM_MOUSEWHEEL => {
@@ -502,6 +510,7 @@ fn trigger_redraw() {
 
 impl PopupManager {
     pub fn new(apps: Vec<AppEntry>, dpi_scale: f32) -> Self {
+        preload_app_icons_async(apps.clone());
         let today = Local::now().date_naive();
         unsafe {
             let hinst = GetModuleHandleW(None).unwrap_or_default();
@@ -570,6 +579,11 @@ impl PopupManager {
                 cal_month_slide: Spring::snappy(0.0),
                 cal_anim_dirty: false,
                 rem_caret_t0: Instant::now(),
+                last_move_redraw: Instant::now(),
+                ql_cached_list: Vec::new(),
+                ql_cache_tab: LauncherTab::Frequent,
+                ql_cache_query: String::new(),
+                ql_cache_dirty: true,
                 toasts: Vec::new(),
                 pending_action: PopupAction::None,
                 dragging_slider: None,
@@ -672,6 +686,7 @@ impl PopupManager {
                 self.ql_focus_spring.set_target(1.0);
                 self.ql_caret_reset = Instant::now();
                 self.ql_anim_dirty = true;
+                self.ql_cache_dirty = true;
                 (620, 480)
             }
             PopupKind::Calendar => {
@@ -918,11 +933,11 @@ impl PopupManager {
                 self.apps
                     .iter()
                     .find(|a| a.name.eq_ignore_ascii_case(&t.item.app_name))
-                    .and_then(|a| get_app_icon(&a.path))
+                    .and_then(|a| get_app_icon_cached(&a.path))
             } else {
                 None
             };
-            let toast_icon = t.item.icon.as_ref().or(fallback_icon.as_ref());
+            let toast_icon = t.item.icon.as_ref().or(fallback_icon.as_deref());
             let text_left = if toast_icon.is_some() { 50.0 } else { 14.0 };
             d2d.render_layered_alpha(t.hwnd, x, y, pw, ph, alpha, |rt| {
                 draw_rounded_box(
@@ -1244,7 +1259,13 @@ impl PopupManager {
                         new_hits.push(HitZone { rect: tr, tag: (*tag).into() });
                     }
 
-                    let filtered = filter_apps_for_tab(&self.apps, self.ql_tab, &self.query);
+                    if self.ql_cache_dirty || self.ql_cache_tab != self.ql_tab || self.ql_cache_query != self.query {
+                        self.ql_cached_list = filter_apps_for_tab(&self.apps, self.ql_tab, &self.query);
+                        self.ql_cache_tab = self.ql_tab;
+                        self.ql_cache_query = self.query.clone();
+                        self.ql_cache_dirty = false;
+                    }
+                    let filtered = &self.ql_cached_list;
                     let page_size = 9usize;
                     let scroll = self.ql_scroll.min(filtered.len().saturating_sub(page_size));
                     let fmt_pin = d2d.make_format("JetBrainsMono NFP", 12.0, FontWeight::Normal, TextAlign::Center, false);
@@ -1296,7 +1317,7 @@ impl PopupManager {
                             let ry = 96.0 + row as f32 * 38.0;
                             let r = D2D_RECT_F { left: 14.0, top: ry, right: w - 14.0, bottom: ry + 34.0 };
                             let active = abs_i == self.selected_idx;
-                            if let Some(icon) = get_app_icon(&app.path) {
+                            if let Some(icon) = get_app_icon_cached(&app.path) {
                                 draw_bgra_image(
                                     rt,
                                     &icon,
@@ -1987,11 +2008,11 @@ impl PopupManager {
                                 self.apps
                                     .iter()
                                     .find(|a| a.name.eq_ignore_ascii_case(&app_name))
-                                    .and_then(|a| get_app_icon(&a.path))
+                                    .and_then(|a| get_app_icon_cached(&a.path))
                             } else {
                                 None
                             };
-                            let g_icon = items[0].icon.as_ref().or(fallback_ic.as_ref());
+                            let g_icon = items[0].icon.as_ref().or(fallback_ic.as_deref());
                             let name_left = if let Some(ic) = g_icon {
                                 if ga > 0.25 {
                                     draw_bgra_image(
@@ -2733,9 +2754,11 @@ impl PopupManager {
                         match parts[0] {
                             "pin" => {
                                 toggle_pin(&app.name);
+                                self.ql_cache_dirty = true;
                             }
                             "admin" => {
                                 launch_app_admin(&app.name, &app.path);
+                                self.ql_cache_dirty = true;
                                 self.close();
                             }
                             "dir" => {
@@ -2744,9 +2767,11 @@ impl PopupManager {
                             }
                             "unfreq" => {
                                 remove_from_frequent(&app.name);
+                                self.ql_cache_dirty = true;
                             }
                             "hide" => {
                                 hide_app(&app.name);
+                                self.ql_cache_dirty = true;
                             }
                             "uninstall" => {
                                 open_uninstall_apps();
@@ -2778,6 +2803,7 @@ impl PopupManager {
                 let filtered = filter_apps_for_tab(&self.apps, self.ql_tab, &self.query);
                 if let Some(app) = filtered.get(i) {
                     toggle_pin(&app.name);
+                    self.ql_cache_dirty = true;
                 }
             }
         } else if let Some(idx_s) = tag.strip_prefix("launch:") {

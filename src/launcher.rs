@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 use windows::core::{w, Interface, PCWSTR};
 use windows::Win32::Foundation::HWND;
@@ -44,7 +44,8 @@ struct LauncherState {
     hidden: Vec<String>,
 }
 
-static APP_ICON_CACHE: OnceLock<Mutex<HashMap<PathBuf, Option<BgraImage>>>> = OnceLock::new();
+static APP_ICON_CACHE: OnceLock<Mutex<HashMap<PathBuf, Option<Arc<BgraImage>>>>> = OnceLock::new();
+static APP_ICON_LOADING: OnceLock<Mutex<std::collections::HashSet<PathBuf>>> = OnceLock::new();
 static LAUNCHER_STATE: OnceLock<Mutex<LauncherState>> = OnceLock::new();
 
 fn state_path() -> PathBuf {
@@ -267,8 +268,47 @@ fn extract_icon_from_file(path: &Path, idx: i32, size: i32) -> Option<BgraImage>
     None
 }
 
-/// Get clean high-res (64x64) app icon WITHOUT the Windows `.lnk` shortcut arrow overlay.
-pub fn get_app_icon(path: &Path) -> Option<BgraImage> {
+/// Non-blocking zero-copy icon lookup for 120Hz+ UI rendering:
+/// returns an `Arc<BgraImage>` immediately from memory cache with zero byte copies.
+pub fn get_app_icon_cached(path: &Path) -> Option<Arc<BgraImage>> {
+    let cache = APP_ICON_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(g) = cache.lock() {
+        if let Some(found) = g.get(path) {
+            return found.clone();
+        }
+    }
+    let loading = APP_ICON_LOADING.get_or_init(|| Mutex::new(std::collections::HashSet::new()));
+    let should_spawn = loading
+        .lock()
+        .map(|mut s| s.insert(path.to_path_buf()))
+        .unwrap_or(false);
+    if should_spawn {
+        let p = path.to_path_buf();
+        std::thread::spawn(move || {
+            let _ = get_app_icon(&p);
+            if let Some(set) = APP_ICON_LOADING.get() {
+                if let Ok(mut s) = set.lock() {
+                    s.remove(&p);
+                }
+            }
+        });
+    }
+    None
+}
+
+/// Preload all Start Menu app icons in a single low-impact background thread at startup
+/// so opening Quick Launch and scrolling through "全部" is instant with zero frame drops.
+pub fn preload_app_icons_async(apps: Vec<AppEntry>) {
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(800));
+        for app in apps {
+            let _ = get_app_icon(&app.path);
+        }
+    });
+}
+
+/// Get clean high-DPI (40x40) app icon WITHOUT the Windows `.lnk` shortcut arrow overlay.
+pub fn get_app_icon(path: &Path) -> Option<Arc<BgraImage>> {
     let cache = APP_ICON_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(g) = cache.lock() {
         if let Some(found) = g.get(path) {
@@ -279,18 +319,19 @@ pub fn get_app_icon(path: &Path) -> Option<BgraImage> {
     let (target, icon_loc) = resolve_lnk(path);
     let img = icon_loc
         .as_ref()
-        .and_then(|(p, idx)| extract_icon_from_file(p, *idx, 64))
+        .and_then(|(p, idx)| extract_icon_from_file(p, *idx, 40))
         .or_else(|| {
             target
                 .as_ref()
-                .and_then(|t| extract_icon_from_file(t, 0, 64))
+                .and_then(|t| extract_icon_from_file(t, 0, 40))
         })
         .or_else(|| {
             target
                 .as_ref()
-                .and_then(|t| file_path_icon_bgra(&t.to_string_lossy(), 64))
+                .and_then(|t| file_path_icon_bgra(&t.to_string_lossy(), 40))
         })
-        .or_else(|| file_path_icon_bgra(&path.to_string_lossy(), 64));
+        .or_else(|| file_path_icon_bgra(&path.to_string_lossy(), 40))
+        .map(Arc::new);
 
     if let Ok(mut g) = cache.lock() {
         g.insert(path.to_path_buf(), img.clone());

@@ -127,6 +127,8 @@ struct BarApp {
     pill_tints: HashMap<String, (f32, f32, f32, f32)>,
     bar_light_polarity: f32,
     bar_global_rgb: (f32, f32, f32),
+    bar_anim_needed: bool,
+    dock_anim_needed: bool,
     tray_anim_x: HashMap<String, Spring>,
     tooltip_shown_at: Instant,
     tooltip_last_id: String,
@@ -343,6 +345,8 @@ fn main() {
             pill_tints: HashMap::new(),
             bar_light_polarity: 0.0,
             bar_global_rgb: (20.0, 22.0, 30.0),
+            bar_anim_needed: true,
+            dock_anim_needed: true,
             tray_anim_x: HashMap::new(),
             tooltip_shown_at: Instant::now(),
             tooltip_last_id: String::new(),
@@ -411,7 +415,9 @@ unsafe extern "system" fn dock_wnd_proc(
             app.dock_leave_at = None;
             app.dock_hover_x = (lparam.0 & 0xFFFF) as i16 as f32 / app.d2d.scale;
             app.dock_hover_y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / app.d2d.scale;
-            let _ = app.render_dock(0.008);
+            if app.render_dock(0.008) {
+                app.dock_anim_needed = true;
+            }
             app.ensure_anim();
             return LRESULT(0);
         }
@@ -420,7 +426,9 @@ unsafe extern "system" fn dock_wnd_proc(
             app.dock_hover_x = -1.0;
             app.dock_hover_y = -1.0;
             app.dock_leave_at = Some(Instant::now());
-            let _ = app.render_dock(0.008);
+            if app.render_dock(0.008) {
+                app.dock_anim_needed = true;
+            }
             app.ensure_anim();
             return LRESULT(0);
         }
@@ -436,7 +444,9 @@ unsafe extern "system" fn dock_wnd_proc(
                             window_list::toggle_window(hwnd_val);
                         }
                         app.apps = window_list::list_taskbar_apps(app.hwnd);
-                        let _ = app.render_dock(0.008);
+                        if app.render_dock(0.008) {
+                app.dock_anim_needed = true;
+            }
                         app.ensure_anim();
                     }
                 }
@@ -583,8 +593,20 @@ impl BarApp {
         let dt = now.duration_since(self.last_anim_at).as_secs_f32().clamp(0.001, 0.04);
         self.last_anim_at = now;
 
-        let bar_dirty = self.render_inner(dt);
-        let dock_dirty = self.render_dock(dt);
+        let bar_dirty = if self.bar_anim_needed {
+            let d = self.render_inner(dt);
+            self.bar_anim_needed = d;
+            d
+        } else {
+            false
+        };
+        let dock_dirty = if self.dock_anim_needed {
+            let d = self.render_dock(dt);
+            self.dock_anim_needed = d;
+            d
+        } else {
+            false
+        };
         let toast_dirty = self.popups.tick_toasts(&self.cfg, self.screen_w, &self.d2d, dt);
         let popup_dirty = self.popups.needs_anim();
         if popup_dirty && self.popups.kind != PopupKind::None {
@@ -841,6 +863,12 @@ impl BarApp {
 
         let bar_dirty = self.render_inner(0.016);
         let dock_dirty = self.render_dock(0.016);
+        if bar_dirty {
+            self.bar_anim_needed = true;
+        }
+        if dock_dirty {
+            self.dock_anim_needed = true;
+        }
         if bar_dirty || dock_dirty || self.popups.needs_anim() {
             self.ensure_anim();
         }
@@ -1264,6 +1292,7 @@ impl BarApp {
 
     fn render(&mut self) {
         if self.render_inner(0.008) {
+            self.bar_anim_needed = true;
             self.ensure_anim();
         }
     }
@@ -1944,6 +1973,8 @@ impl BarApp {
         }
         if changed {
             self.glass_strip = strip;
+            self.bar_anim_needed = true;
+            self.dock_anim_needed = true;
             self.ensure_anim();
         }
     }
@@ -1973,6 +2004,7 @@ impl BarApp {
         if (self.dock_hide_spring.target - target).abs() > 0.01 {
             self.dock_revealed = should_show;
             self.dock_hide_spring.set_target(target);
+            self.dock_anim_needed = true;
             self.ensure_anim();
         }
     }
