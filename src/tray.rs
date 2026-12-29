@@ -283,7 +283,7 @@ unsafe extern "system" fn tray_monitor_wnd_proc(
                 let first_line_tip = tip.lines().next().unwrap_or("").trim().to_string();
 
                 let new_icon = if (nid.u_flags & NIF_ICON) != 0 && nid.h_icon != 0 {
-                    hicon_to_bgra(HICON(nid.h_icon as usize as *mut _), 22)
+                    hicon_to_bgra(HICON(nid.h_icon as usize as *mut _), 48)
                 } else {
                     None
                 };
@@ -308,7 +308,7 @@ unsafe extern "system" fn tray_monitor_wnd_proc(
                         if let Some(ic) = new_icon {
                             existing.icon = Some(ic);
                         } else if existing.icon.is_none() && !exe_path.is_empty() {
-                            existing.icon = file_path_icon_bgra(&exe_path, 22);
+                            existing.icon = file_path_icon_bgra(&exe_path, 48);
                         }
                     } else {
                         let name = if !first_line_tip.is_empty() {
@@ -320,7 +320,7 @@ unsafe extern "system" fn tray_monitor_wnd_proc(
                         };
                         let icon = new_icon.or_else(|| {
                             if !exe_path.is_empty() {
-                                file_path_icon_bgra(&exe_path, 22)
+                                file_path_icon_bgra(&exe_path, 48)
                             } else {
                                 None
                             }

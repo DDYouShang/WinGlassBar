@@ -389,10 +389,33 @@ pub fn hicon_to_bgra(hicon: HICON, size: i32) -> Option<BgraImage> {
     }
 }
 
-/// Extract shell icon for any file path (.exe / .lnk) via SHGetFileInfoW.
+/// Extract high-res shell icon for any file path (.exe / .dll / .ico / .lnk):
+/// prefers `PrivateExtractIconsW` at the requested `size` (e.g. 48/64/96) and falls back to `SHGetFileInfoW`.
 pub fn file_path_icon_bgra(path: &str, size: i32) -> Option<BgraImage> {
     let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
     unsafe {
+        if wide.len() <= 260 {
+            let mut path_arr = [0u16; 260];
+            path_arr[..wide.len()].copy_from_slice(&wide);
+            let mut hicon = HICON::default();
+            let mut icon_id = 0u32;
+            let n = windows::Win32::UI::WindowsAndMessaging::PrivateExtractIconsW(
+                &path_arr,
+                0,
+                size,
+                size,
+                Some(std::slice::from_mut(&mut hicon)),
+                Some(&mut icon_id),
+                0,
+            );
+            if n > 0 && !hicon.0.is_null() {
+                let img = hicon_to_bgra(hicon, size);
+                let _ = DestroyIcon(hicon);
+                if img.is_some() {
+                    return img;
+                }
+            }
+        }
         let mut sfi = SHFILEINFOW::default();
         let res = SHGetFileInfoW(
             PCWSTR(wide.as_ptr()),

@@ -10,17 +10,23 @@
 
 ## 效果预览
 
-### 1. 岛屿合并模式（`island_mode = true`，默认）
+### 1. 岛屿合并模式 + 底部程序坞（默认）
 
 | 浅色壁纸自适应（白霜毛玻璃 + 深色字） | 深色壁纸自适应（烟熏毛玻璃 + 白色字） |
 | :---: | :---: |
 | ![岛屿合并模式-浅色](assets/screenshots/preview-island-light.jpg) | ![岛屿合并模式-深色](assets/screenshots/preview-island-dark.jpg) |
 
-### 2. 独立胶囊模式（`island_mode = false`，可在「设置 → 外观」一键切换）
+### 2. 独立胶囊模式 + 底部程序坞（可在「设置 → 外观」一键切换）
 
 | 深色国风壁纸（独立悬浮胶囊 + 底部 Dock） | 明亮动漫壁纸（独立悬浮胶囊 + 底部 Dock） |
 | :---: | :---: |
 | ![独立胶囊模式-深色](assets/screenshots/preview-pills-dark.jpg) | ![独立胶囊模式-明亮](assets/screenshots/preview-pills-light.jpg) |
+
+### 3. 经典顶栏任务栏模式（不使用底部程序坞，窗口图标位于顶栏左侧）
+
+| 人像暗调壁纸（纯顶栏经典模式） | WLOP 机车壁纸（纯顶栏经典模式） |
+| :---: | :---: |
+| ![经典顶栏模式-浅色](assets/screenshots/preview-classic-light.jpg) | ![经典顶栏模式-深色](assets/screenshots/preview-classic-dark.jpg) |
 
 ---
 

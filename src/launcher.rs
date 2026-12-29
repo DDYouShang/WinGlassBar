@@ -234,6 +234,28 @@ fn extract_icon_from_file(path: &Path, idx: i32, size: i32) -> Option<BgraImage>
         .chain(std::iter::once(0))
         .collect();
     unsafe {
+        if wide.len() <= 260 {
+            let mut path_arr = [0u16; 260];
+            path_arr[..wide.len()].copy_from_slice(&wide);
+            let mut hicon = HICON::default();
+            let mut icon_id = 0u32;
+            let n = windows::Win32::UI::WindowsAndMessaging::PrivateExtractIconsW(
+                &path_arr,
+                idx,
+                size,
+                size,
+                Some(std::slice::from_mut(&mut hicon)),
+                Some(&mut icon_id),
+                0,
+            );
+            if n > 0 && !hicon.0.is_null() {
+                let img = hicon_to_bgra(hicon, size);
+                let _ = DestroyIcon(hicon);
+                if img.is_some() {
+                    return img;
+                }
+            }
+        }
         let mut large = HICON::default();
         let count = ExtractIconExW(PCWSTR(wide.as_ptr()), idx, Some(&mut large), None, 1);
         if count > 0 && !large.0.is_null() {
@@ -245,7 +267,7 @@ fn extract_icon_from_file(path: &Path, idx: i32, size: i32) -> Option<BgraImage>
     None
 }
 
-/// Get clean app icon WITHOUT the Windows `.lnk` shortcut arrow overlay.
+/// Get clean high-res (64x64) app icon WITHOUT the Windows `.lnk` shortcut arrow overlay.
 pub fn get_app_icon(path: &Path) -> Option<BgraImage> {
     let cache = APP_ICON_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(g) = cache.lock() {
@@ -257,18 +279,18 @@ pub fn get_app_icon(path: &Path) -> Option<BgraImage> {
     let (target, icon_loc) = resolve_lnk(path);
     let img = icon_loc
         .as_ref()
-        .and_then(|(p, idx)| extract_icon_from_file(p, *idx, 24))
+        .and_then(|(p, idx)| extract_icon_from_file(p, *idx, 64))
         .or_else(|| {
             target
                 .as_ref()
-                .and_then(|t| extract_icon_from_file(t, 0, 24))
+                .and_then(|t| extract_icon_from_file(t, 0, 64))
         })
         .or_else(|| {
             target
                 .as_ref()
-                .and_then(|t| file_path_icon_bgra(&t.to_string_lossy(), 24))
+                .and_then(|t| file_path_icon_bgra(&t.to_string_lossy(), 64))
         })
-        .or_else(|| file_path_icon_bgra(&path.to_string_lossy(), 24));
+        .or_else(|| file_path_icon_bgra(&path.to_string_lossy(), 64));
 
     if let Ok(mut g) = cache.lock() {
         g.insert(path.to_path_buf(), img.clone());

@@ -538,9 +538,9 @@ impl PopupManager {
                 ql_tab: LauncherTab::All,
                 ql_scroll: 0,
                 ql_menu: None,
-                ql_tab_spring: Spring::new(0.0, 960.0, 0.92),
-                ql_sel_spring: Spring::new(0.0, 1100.0, 0.95),
-                ql_focus_spring: Spring::new(0.0, 820.0, 0.95),
+                ql_tab_spring: Spring::new(0.0, 1850.0, 0.92),
+                ql_sel_spring: Spring::new(0.0, 2400.0, 0.94),
+                ql_focus_spring: Spring::new(0.0, 1400.0, 0.95),
                 ql_anim_dirty: false,
                 ql_caret_x: 46.0,
                 ql_caret_y: 44.0,
@@ -668,7 +668,7 @@ impl PopupManager {
                 };
                 self.ql_tab_spring.snap(tab_x);
                 self.ql_sel_spring.snap(96.0);
-                self.ql_focus_spring = Spring::new(0.0, 820.0, 0.95);
+                self.ql_focus_spring = Spring::new(0.0, 1400.0, 0.95);
                 self.ql_focus_spring.set_target(1.0);
                 self.ql_caret_reset = Instant::now();
                 self.ql_anim_dirty = true;
