@@ -15,6 +15,7 @@ toml = "0.8"
 chrono = { version = "0.4", features = ["clock"] }
 dirs = "5"
 windows = { version = "0.58", features = [
+    "Win32_Devices_Display",
     "Win32_Foundation",
     "Win32_Graphics_Direct2D",
     "Win32_Graphics_Direct2D_Common",
@@ -45,6 +46,7 @@ windows = { version = "0.58", features = [
     "Win32_UI_WindowsAndMessaging",
     "ApplicationModel",
     "Data_Xml_Dom",
+    "Devices_Radios",
     "Foundation",
     "Foundation_Collections",
     "Foundation_Numerics",

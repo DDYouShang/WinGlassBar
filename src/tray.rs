@@ -430,9 +430,12 @@ pub fn start_tray_monitor() {
         );
         SetTimer(hwnd, 1, 150, None);
 
-        // Broadcast TaskbarCreated after a short delay so all running tray apps re-register with us
+        // Broadcast TaskbarCreated twice (at 350ms and 1300ms) so all running tray apps
+        // reliably re-register even after an elevated restart or Explorer race.
         std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(250));
+            std::thread::sleep(Duration::from_millis(350));
+            let _ = SendNotifyMessageW(HWND_BROADCAST, tb_msg, WPARAM(0), LPARAM(0));
+            std::thread::sleep(Duration::from_millis(950));
             let _ = SendNotifyMessageW(HWND_BROADCAST, tb_msg, WPARAM(0), LPARAM(0));
         });
 

@@ -2,6 +2,7 @@
 
 mod anim;
 mod config;
+mod control_center;
 mod d2d;
 mod launcher;
 mod media;
@@ -45,6 +46,7 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 
 use anim::{Spring, VsyncPacer};
 use config::AppConfig;
+use control_center::ControlCenterService;
 use d2d::{
     draw_bgra_image, draw_circle, draw_rounded_box, draw_text, rect_contains, rgba, D2DContext,
     FontWeight, TextAlign,
@@ -110,6 +112,7 @@ struct BarApp {
     pill_dragging: bool,
     media: MediaService,
     notifs: NotificationService,
+    cc: ControlCenterService,
     popups: PopupManager,
     hits: Vec<BarHit>,
     hover_x: f32,
@@ -123,6 +126,7 @@ struct BarApp {
     glass_strip: Vec<(f32, f32, f32)>,
     pill_tints: HashMap<String, (f32, f32, f32, f32)>,
     bar_light_polarity: f32,
+    bar_global_rgb: (f32, f32, f32),
     tray_anim_x: HashMap<String, Spring>,
     tooltip_shown_at: Instant,
     tooltip_last_id: String,
@@ -157,7 +161,14 @@ fn main() {
         }
     }
 
-    let cfg = AppConfig::load();
+    let mut cfg = AppConfig::load();
+    if cfg.modules.control_center && !cfg.right_order.iter().any(|x| x == "control_center") {
+        if let Some(pos) = cfg.right_order.iter().position(|x| x == "notifications") {
+            cfg.right_order.insert(pos, "control_center".to_string());
+        } else {
+            cfg.right_order.push("control_center".to_string());
+        }
+    }
     config::apply_process_priority(cfg.high_priority);
     config::ensure_embedded_font();
     let want_top = !cfg.dock_mode && cfg.align_taskbar_top;
@@ -266,7 +277,9 @@ fn main() {
         )
         .unwrap_or_default();
 
-        taskbar_ctrl::register_appbar(hwnd, screen_w, total_h_phys, APPBAR_CALLBACK);
+        if cfg.reserve_work_area {
+            taskbar_ctrl::register_appbar(hwnd, screen_w, total_h_phys, APPBAR_CALLBACK);
+        }
         let _ = RegisterHotKey(hwnd, HOTKEY_QL, MOD_CONTROL | MOD_ALT, VK_SPACE.0 as u32);
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         SetTimer(hwnd, TIMER_REFRESH, 1000, None);
@@ -314,6 +327,7 @@ fn main() {
             pill_dragging: false,
             media,
             notifs,
+            cc: ControlCenterService::new(),
             popups: PopupManager::new(installed_apps, dpi_scale),
             hits: Vec::new(),
             hover_x: -1.0,
@@ -327,6 +341,7 @@ fn main() {
             glass_strip: Vec::new(),
             pill_tints: HashMap::new(),
             bar_light_polarity: 0.0,
+            bar_global_rgb: (20.0, 22.0, 30.0),
             tray_anim_x: HashMap::new(),
             tooltip_shown_at: Instant::now(),
             tooltip_last_id: String::new(),
@@ -789,36 +804,12 @@ impl BarApp {
             self.sort_tray_items();
         }
 
-        let bar_bottom_px = self.d2d.px(self.cfg.bar_height + self.cfg.bar_padding_top + 2);
         if self.cfg.hide_native_taskbar {
             taskbar_ctrl::hide_native_taskbar();
         }
-        taskbar_ctrl::ensure_top_work_area(bar_bottom_px, self.screen_w, self.screen_h);
-        unsafe {
-            let fg = GetForegroundWindow();
-            let lbtn_down = (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0;
-            if !fg.0.is_null() && !lbtn_down && fg != self.hwnd && fg != self.dock_hwnd && !IsZoomed(fg).as_bool() {
-                let mut fr = windows::Win32::Foundation::RECT::default();
-                if GetWindowRect(fg, &mut fr).is_ok() {
-                    let fw = fr.right - fr.left;
-                    let fh = fr.bottom - fr.top;
-                    let is_fullscreen = fw >= self.screen_w && fh >= self.screen_h;
-                    let is_tiny = fw < 160 || fh < 80;
-                    if !is_fullscreen && !is_tiny && fr.top >= 0 && fr.top < bar_bottom_px {
-                        let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowPos(
-                            fg,
-                            HWND::default(),
-                            fr.left,
-                            bar_bottom_px,
-                            0,
-                            0,
-                            windows::Win32::UI::WindowsAndMessaging::SWP_NOSIZE
-                                | windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER
-                                | windows::Win32::UI::WindowsAndMessaging::SWP_NOACTIVATE,
-                        );
-                    }
-                }
-            }
+        if self.cfg.reserve_work_area {
+            let bar_bottom_px = self.d2d.px(self.cfg.bar_height + self.cfg.bar_padding_top + 2);
+            taskbar_ctrl::ensure_top_work_area(bar_bottom_px, self.screen_w, self.screen_h);
         }
 
         // Drain new Windows notifications -> built-in smoked-glass Toast
@@ -867,14 +858,19 @@ impl BarApp {
                 &mut self.cfg,
                 &self.media,
                 &self.notifs,
+                &self.cc,
                 self.screen_w,
             );
         }
         match self.popups.pending_action.clone() {
             PopupAction::ConfigChanged => {
                 self.popups.pending_action = PopupAction::None;
-                let total_h = self.d2d.px(self.cfg.bar_height + self.cfg.bar_padding_top + 4);
-                taskbar_ctrl::update_appbar_height(self.hwnd, self.screen_w, total_h);
+                if self.cfg.reserve_work_area {
+                    let total_h = self.d2d.px(self.cfg.bar_height + self.cfg.bar_padding_top + 4);
+                    taskbar_ctrl::update_appbar_height(self.hwnd, self.screen_w, total_h);
+                } else {
+                    taskbar_ctrl::unregister_appbar(self.hwnd);
+                }
                 self.render();
                 let _ = self.render_dock(0.008);
             }
@@ -884,8 +880,10 @@ impl BarApp {
                 self.cfg.align_taskbar_top = want_top;
                 let _ = self.cfg.save();
                 taskbar_ctrl::apply_taskbar_edge_and_restart(want_top, self.cfg.hide_native_taskbar);
-                let total_h = self.d2d.px(self.cfg.bar_height + self.cfg.bar_padding_top + 4);
-                taskbar_ctrl::register_appbar(self.hwnd, self.screen_w, total_h, APPBAR_CALLBACK);
+                if self.cfg.reserve_work_area {
+                    let total_h = self.d2d.px(self.cfg.bar_height + self.cfg.bar_padding_top + 4);
+                    taskbar_ctrl::register_appbar(self.hwnd, self.screen_w, total_h, APPBAR_CALLBACK);
+                }
                 if self.cfg.hide_native_taskbar {
                     taskbar_ctrl::set_taskbar_autohide_state(true);
                     taskbar_ctrl::hide_native_taskbar();
@@ -915,8 +913,9 @@ impl BarApp {
     }
 
     fn render_popup_dt(&mut self, dt: f32) {
+        self.popups.set_bar_theme(self.bar_global_rgb, self.bar_light_polarity);
         self.popups
-            .render(&self.d2d, &mut self.cfg, &self.media, &self.notifs, dt);
+            .render(&self.d2d, &mut self.cfg, &self.media, &self.notifs, &self.cc, dt);
     }
 
     fn hit_at(&self, x: f32, y: f32) -> Option<&BarHit> {
@@ -942,6 +941,8 @@ impl BarApp {
             Some("volume")
         } else if hit_id == "systray_toggle" {
             Some("systray")
+        } else if hit_id == "control_center" {
+            Some("control_center")
         } else if hit_id == "notifications" {
             Some("notifications")
         } else if hit_id == "power" {
@@ -1171,6 +1172,15 @@ impl BarApp {
                 self.tray_items = tray::list_tray_items();
                 self.sort_tray_items();
             }
+        } else if hit_id == "control_center" {
+            self.cc.refresh_async();
+            self.popups.toggle(
+                PopupKind::ControlCenter,
+                phys_x - self.d2d.px(140),
+                popup_y,
+                self.screen_w,
+                &self.cfg,
+            );
         } else if hit_id == "notifications" {
             self.popups.toggle(
                 PopupKind::Notifications,
@@ -1346,6 +1356,7 @@ impl BarApp {
                 "systray" if self.cfg.modules.systray => {
                     Some(28.0 + visible_tray.len() as f32 * 24.0 + if visible_tray.is_empty() { 4.0 } else { 6.0 })
                 }
+                "control_center" if self.cfg.modules.control_center => Some(32.0),
                 "notifications" if self.cfg.modules.notifications => Some(32.0),
                 "power" if self.cfg.modules.power_menu => Some(32.0),
                 _ => None,
@@ -1364,12 +1375,34 @@ impl BarApp {
         if let Some(cw) = pill_width_of("clock") {
             positioned.push(("clock".into(), (screen_w_dip - cw) * 0.5, cw));
         }
+        let island_group = |id: &str| -> Option<&'static str> {
+            match id {
+                "cpu" | "memory" => Some("res"),
+                "language" | "volume" | "control_center" | "notifications" | "power" => Some("ctrl"),
+                _ => None,
+            }
+        };
+        let island_active = self.cfg.island_mode && !self.cfg.free_pill_layout;
+
         let mut rx = screen_w_dip - pad_x;
         let mut right_pos: Vec<(String, f32, f32)> = Vec::new();
+        let mut prev_group: Option<&'static str> = None;
         for id in self.cfg.right_order.iter().rev() {
             if let Some(w) = pill_width_of(id) {
+                let grp = if island_active { island_group(id) } else { None };
+                if let Some(pg) = prev_group {
+                    let gap = if grp.is_some() && grp == Some(pg) {
+                        0.0
+                    } else if island_active {
+                        8.0
+                    } else {
+                        6.0
+                    };
+                    rx -= gap;
+                }
                 right_pos.push((id.clone(), rx - w, w));
-                rx -= w + 6.0;
+                rx -= w;
+                prev_group = grp.or(Some("__solo__"));
             }
         }
         right_pos.reverse();
@@ -1489,6 +1522,7 @@ impl BarApp {
                 let k = 1.0 - (-dt * 12.0).exp();
                 let dp = tgt_pol - self.bar_light_polarity;
                 self.bar_light_polarity += dp * k;
+                self.bar_global_rgb = g;
                 if dp.abs() > 0.008 {
                     anim_dirty = true;
                 }
@@ -1497,9 +1531,70 @@ impl BarApp {
                 ((18.0, 20.0, 28.0), 0.0)
             };
 
+            // When island_mode is ON, render one cohesive glass capsule per group ("res", "ctrl")
+            // with subtle vertical dividers between adjacent sub-items.
+            let mut drawn_groups: Vec<(&'static str, f32, f32)> = Vec::new();
+            let draw_glass_capsule = |rect: D2D_RECT_F, hov_t: f32, px: f32, pw: f32| {
+                if immersive && !strip_ref.is_empty() {
+                    let n = strip_ref.len() as f32;
+                    let i0 = ((px * scale_x / self.screen_w as f32) * n).floor().clamp(0.0, n - 1.0) as usize;
+                    let i1 = (((px + pw) * scale_x / self.screen_w as f32) * n).ceil().clamp(0.0, n) as usize;
+                    let (mut sr, mut sg, mut sb, mut cnt) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+                    for s in &strip_ref[i0..i1.max(i0 + 1).min(strip_ref.len())] {
+                        sr += s.0;
+                        sg += s.1;
+                        sb += s.2;
+                        cnt += 1.0;
+                    }
+                    let loc = if cnt > 0.0 { (sr / cnt, sg / cnt, sb / cnt) } else { global_rgb };
+                    let er = loc.0 * 0.55 + global_rgb.0 * 0.45;
+                    let eg = loc.1 * 0.55 + global_rgb.1 * 0.45;
+                    let eb = loc.2 * 0.55 + global_rgb.2 * 0.45;
+                    let p = global_pol;
+                    let lerp = |a: f32, b: f32| a + (b - a) * p;
+                    let fr = lerp(er * 0.58 + 14.0 * 0.42, er * 0.64 + 255.0 * 0.36).round().clamp(0.0, 255.0) as u8;
+                    let fg = lerp(eg * 0.58 + 16.0 * 0.42, eg * 0.64 + 255.0 * 0.36).round().clamp(0.0, 255.0) as u8;
+                    let fb = lerp(eb * 0.58 + 24.0 * 0.42, eb * 0.64 + 255.0 * 0.36).round().clamp(0.0, 255.0) as u8;
+                    let fill_a = lerp(0.66, 0.64) + 0.14 * hov_t;
+                    let rim_a = lerp(0.18 + 0.10 * hov_t, 0.72);
+                    let rim_w = lerp(0.9, 1.0);
+                    let sheen_a = lerp(0.14, 0.42);
+                    draw_rounded_box(rt, rect, r, rgba(fr, fg, fb, fill_a.min(0.88)), Some((rgba(255, 255, 255, rim_a), rim_w)));
+                    let sheen_r = D2D_RECT_F {
+                        left: rect.left + r * 0.55,
+                        top: rect.top + 1.2,
+                        right: rect.right - r * 0.55,
+                        bottom: rect.top + 2.3,
+                    };
+                    if sheen_r.right > sheen_r.left {
+                        draw_rounded_box(rt, sheen_r, 0.55, rgba(255, 255, 255, sheen_a), None);
+                    }
+                } else {
+                    let a = alpha + ((alpha + 0.20).min(0.94) - alpha) * hov_t;
+                    draw_rounded_box(rt, rect, r, rgba(18, 20, 28, a), None);
+                }
+            };
+
+            if island_active {
+                for (id, px, pw, _) in &draw_list {
+                    if let Some(grp) = island_group(id) {
+                        if let Some(entry) = drawn_groups.iter_mut().find(|(g, _, _)| *g == grp) {
+                            entry.1 = entry.1.min(*px);
+                            entry.2 = entry.2.max(*px + *pw);
+                        } else {
+                            drawn_groups.push((grp, *px, *px + *pw));
+                        }
+                    }
+                }
+                for &(_, gl, gr) in &drawn_groups {
+                    draw_glass_capsule(D2D_RECT_F { left: gl, top, right: gr, bottom }, 0.0, gl, gr - gl);
+                }
+            }
+
             for (id, px, pw, hov_t) in &draw_list {
                 let rect = D2D_RECT_F { left: *px, top, right: *px + *pw, bottom };
                 new_pill_rects.push((id.clone(), rect));
+                let in_island = island_active && island_group(id).is_some();
 
                 // Compute per-pill frosted glass fill (65% local + 35% global for smooth harmony)
                 let (fg_col, fg_dim, fg_pow, pill_hov_bg, pill_act_bg, pill_act_bd) = if immersive && !strip_ref.is_empty() {
@@ -1541,32 +1636,44 @@ impl BarApp {
                     let (er, eg, eb, p) = (entry.0, entry.1, entry.2, entry.3);
                     let lerp = |a: f32, b: f32| a + (b - a) * p;
 
-                    // Smoothly cross-fade between deep smoked glass (p=0) and light frosted quartz (p=1)
-                    let base_r = lerp(er * 0.58 + 14.0 * 0.42, er * 0.64 + 255.0 * 0.36);
-                    let base_g = lerp(eg * 0.58 + 16.0 * 0.42, eg * 0.64 + 255.0 * 0.36);
-                    let base_b = lerp(eb * 0.58 + 24.0 * 0.42, eb * 0.64 + 255.0 * 0.36);
-                    let fr = base_r.round().clamp(0.0, 255.0) as u8;
-                    let fg = base_g.round().clamp(0.0, 255.0) as u8;
-                    let fb = base_b.round().clamp(0.0, 255.0) as u8;
-                    let fill_a = lerp(0.66, 0.64) + 0.16 * *hov_t;
-                    let rim_a = lerp(0.18 + 0.10 * *hov_t, 0.72);
-                    let rim_w = lerp(0.9, 1.0);
-                    let sheen_a = lerp(0.14, 0.42);
-                    draw_rounded_box(
-                        rt,
-                        rect,
-                        r,
-                        rgba(fr, fg, fb, fill_a.min(0.88)),
-                        Some((rgba(255, 255, 255, rim_a), rim_w)),
-                    );
-                    let sheen_r = D2D_RECT_F {
-                        left: rect.left + r * 0.55,
-                        top: rect.top + 1.2,
-                        right: rect.right - r * 0.55,
-                        bottom: rect.top + 2.3,
-                    };
-                    if sheen_r.right > sheen_r.left {
-                        draw_rounded_box(rt, sheen_r, 0.55, rgba(255, 255, 255, sheen_a), None);
+                    if !in_island {
+                        // Smoothly cross-fade between deep smoked glass (p=0) and light frosted quartz (p=1)
+                        let base_r = lerp(er * 0.58 + 14.0 * 0.42, er * 0.64 + 255.0 * 0.36);
+                        let base_g = lerp(eg * 0.58 + 16.0 * 0.42, eg * 0.64 + 255.0 * 0.36);
+                        let base_b = lerp(eb * 0.58 + 24.0 * 0.42, eb * 0.64 + 255.0 * 0.36);
+                        let fr = base_r.round().clamp(0.0, 255.0) as u8;
+                        let fg = base_g.round().clamp(0.0, 255.0) as u8;
+                        let fb = base_b.round().clamp(0.0, 255.0) as u8;
+                        let fill_a = lerp(0.66, 0.64) + 0.16 * *hov_t;
+                        let rim_a = lerp(0.18 + 0.10 * *hov_t, 0.72);
+                        let rim_w = lerp(0.9, 1.0);
+                        let sheen_a = lerp(0.14, 0.42);
+                        draw_rounded_box(
+                            rt,
+                            rect,
+                            r,
+                            rgba(fr, fg, fb, fill_a.min(0.88)),
+                            Some((rgba(255, 255, 255, rim_a), rim_w)),
+                        );
+                        let sheen_r = D2D_RECT_F {
+                            left: rect.left + r * 0.55,
+                            top: rect.top + 1.2,
+                            right: rect.right - r * 0.55,
+                            bottom: rect.top + 2.3,
+                        };
+                        if sheen_r.right > sheen_r.left {
+                            draw_rounded_box(rt, sheen_r, 0.55, rgba(255, 255, 255, sheen_a), None);
+                        }
+                    } else if *hov_t > 0.01 {
+                        let hc = lerp(255.0, 0.0).round() as u8;
+                        let ha = lerp(0.16, 0.08) * *hov_t;
+                        draw_rounded_box(
+                            rt,
+                            D2D_RECT_F { left: rect.left + 2.0, top: rect.top + 3.0, right: rect.right - 2.0, bottom: rect.bottom - 3.0 },
+                            (r - 3.0).max(4.0),
+                            rgba(hc, hc, hc, ha),
+                            None,
+                        );
                     }
                     let fg_r = lerp(245.0, 22.0).round() as u8;
                     let fg_g = lerp(247.0, 24.0).round() as u8;
@@ -1588,8 +1695,18 @@ impl BarApp {
                         rgba(255, 255, 255, lerp(0.42, 0.85)),
                     )
                 } else {
-                    let a = alpha + ((alpha + 0.20).min(0.94) - alpha) * *hov_t;
-                    draw_rounded_box(rt, rect, r, rgba(18, 20, 28, a), None);
+                    if !in_island {
+                        let a = alpha + ((alpha + 0.20).min(0.94) - alpha) * *hov_t;
+                        draw_rounded_box(rt, rect, r, rgba(18, 20, 28, a), None);
+                    } else if *hov_t > 0.01 {
+                        draw_rounded_box(
+                            rt,
+                            D2D_RECT_F { left: rect.left + 2.0, top: rect.top + 3.0, right: rect.right - 2.0, bottom: rect.bottom - 3.0 },
+                            (r - 3.0).max(4.0),
+                            rgba(255, 255, 255, 0.14 * *hov_t),
+                            None,
+                        );
+                    }
                     (
                         rgba(245, 247, 250, 0.96),
                         rgba(245, 247, 250, 0.85),
@@ -1599,6 +1716,24 @@ impl BarApp {
                         rgba(255, 255, 255, 0.42),
                     )
                 };
+
+                // Subtle vertical divider on left edge of non-first sub-items inside an island
+                if in_island {
+                    if let Some(grp) = island_group(id) {
+                        if let Some(&(_, gl, _)) = drawn_groups.iter().find(|(g, _, _)| *g == grp) {
+                            if rect.left > gl + 2.0 {
+                                let div_c = if global_pol > 0.5 { rgba(0, 0, 0, 0.12) } else { rgba(255, 255, 255, 0.14) };
+                                draw_rounded_box(
+                                    rt,
+                                    D2D_RECT_F { left: rect.left, top: top + 9.0, right: rect.left + 1.0, bottom: bottom - 9.0 },
+                                    0.5,
+                                    div_c,
+                                    None,
+                                );
+                            }
+                        }
+                    }
+                }
 
                 match id.as_str() {
                     "quick_launch" => {
@@ -1654,6 +1789,10 @@ impl BarApp {
                     "power" => {
                         draw_text(rt, "\u{f011}", &fmt_icon, rect, fg_pow);
                         new_hits.push(BarHit { rect, id: "power".into(), tooltip: String::new() });
+                    }
+                    "control_center" => {
+                        draw_text(rt, "\u{f1de}", &fmt_icon, rect, fg_col);
+                        new_hits.push(BarHit { rect, id: "control_center".into(), tooltip: String::new() });
                     }
                     "notifications" => {
                         draw_text(rt, "\u{f0f3}", &fmt_icon, rect, fg_col);
@@ -1881,14 +2020,26 @@ impl BarApp {
         let hy = self.dock_hover_y;
         let hovering_dock = hx >= 0.0 && hy >= 0.0 && hx <= dock_w_dip && hy <= dock_h_dip;
 
+        let nearest_idx = if hovering_dock {
+            let raw = ((hx - pad_x) / base_slot).floor() as isize;
+            Some(raw.clamp(0, shown.saturating_sub(1) as isize) as usize)
+        } else {
+            None
+        };
         for (i, app) in self.apps.iter().take(shown).enumerate() {
             let center_x = pad_x + i as f32 * base_slot + base_slot * 0.5;
-            let target_scale = if hovering_dock {
+            let target_scale = if let Some(ni) = nearest_idx {
                 let dist = (hx - center_x).abs();
-                // Tight macOS Gaussian curve: center pops big (1.30x), immediate neighbors nudge subtly (1.06x)
-                let sigma = 30.0f32;
+                let sigma = 24.0f32;
                 let bell = (-(dist * dist) / (2.0 * sigma * sigma)).exp();
-                1.0 + 0.30 * bell
+                let slot_weight = if i == ni {
+                    1.0
+                } else if (i as isize - ni as isize).abs() == 1 {
+                    0.50
+                } else {
+                    0.20
+                };
+                1.0 + 0.30 * bell * slot_weight
             } else {
                 1.0
             };
@@ -1909,14 +2060,51 @@ impl BarApp {
         let mut new_hits = Vec::with_capacity(shown);
 
         self.d2d.render_layered_alpha(self.dock_hwnd, x, y, dock_w_phys, dock_h_phys, master_alpha, |rt| {
-            // Frosted macOS-style rounded glass shelf
-            draw_rounded_box(
-                rt,
-                D2D_RECT_F { left: 1.0, top: pill_top, right: dock_w_dip - 1.0, bottom: pill_bot },
-                18.0,
-                rgba(22, 24, 34, (alpha + 0.14).min(0.84)),
-                Some((rgba(255, 255, 255, 0.14), 1.0)),
-            );
+            // Adaptive frosted macOS-style rounded glass shelf synced with the top bar theme
+            let p_pol = if self.cfg.immersive_bar {
+                self.bar_light_polarity.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let lerp_d = |a: f32, b: f32| a + (b - a) * p_pol;
+            let (er, eg, eb) = self.bar_global_rgb;
+            let (shelf_bg, shelf_rim, sheen_a) = if self.cfg.immersive_bar {
+                let dr = er * 0.52 + 16.0 * 0.48;
+                let dg = eg * 0.52 + 18.0 * 0.48;
+                let db = eb * 0.52 + 26.0 * 0.48;
+                let lr = er * 0.58 + 255.0 * 0.42;
+                let lg = eg * 0.58 + 255.0 * 0.42;
+                let lb = eb * 0.58 + 255.0 * 0.42;
+                (
+                    rgba(
+                        lerp_d(dr, lr).round().clamp(0.0, 255.0) as u8,
+                        lerp_d(dg, lg).round().clamp(0.0, 255.0) as u8,
+                        lerp_d(db, lb).round().clamp(0.0, 255.0) as u8,
+                        lerp_d((alpha + 0.14).min(0.84), 0.64),
+                    ),
+                    rgba(255, 255, 255, lerp_d(0.18, 0.72)),
+                    lerp_d(0.14, 0.42),
+                )
+            } else {
+                (
+                    rgba(22, 24, 34, (alpha + 0.14).min(0.84)),
+                    rgba(255, 255, 255, 0.14),
+                    0.0,
+                )
+            };
+            let shelf_r = D2D_RECT_F { left: 1.0, top: pill_top, right: dock_w_dip - 1.0, bottom: pill_bot };
+            draw_rounded_box(rt, shelf_r, 18.0, shelf_bg, Some((shelf_rim, 1.0)));
+            if sheen_a > 0.01 {
+                let sheen_r = D2D_RECT_F {
+                    left: shelf_r.left + 12.0,
+                    top: shelf_r.top + 1.2,
+                    right: shelf_r.right - 12.0,
+                    bottom: shelf_r.top + 2.4,
+                };
+                if sheen_r.right > sheen_r.left {
+                    draw_rounded_box(rt, sheen_r, 0.6, rgba(255, 255, 255, sheen_a), None);
+                }
+            }
 
             for (i, app) in self.apps.iter().take(shown).enumerate() {
                 let s = scales[i];
@@ -1953,12 +2141,13 @@ impl BarApp {
 
                 // Classic macOS indicator dot centered neatly beneath each running app
                 let dot_r = if app.is_foreground { 2.6 } else { 1.8 };
+                let dc = lerp_d(245.0, 24.0).round() as u8;
                 let dot_col = if app.is_foreground {
-                    rgba(255, 255, 255, 0.96)
+                    rgba(dc, dc, dc, 0.96)
                 } else if app.is_minimized {
-                    rgba(245, 247, 250, 0.35)
+                    rgba(dc, dc, dc, 0.35)
                 } else {
-                    rgba(245, 247, 250, 0.65)
+                    rgba(dc, dc, dc, 0.65)
                 };
                 draw_circle(rt, center_x, pill_bot - 5.5, dot_r, dot_col);
 

@@ -311,3 +311,56 @@ pub fn close_window(hwnd_raw: isize) {
         let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
     }
 }
+
+/// Focus an application window matching a notification's `app_name`:
+/// 1) Match visible/minimized taskbar windows by title or process name.
+/// 2) Fallback: match system tray icon (for tray-minimized apps like QQ / WeChat / MailMaster)
+///    and send a double-left-click to restore it.
+/// 3) Fallback: launch matching installed app entry from Quick Launch list.
+pub fn focus_app_by_name(app_name: &str, launcher_apps: &[crate::launcher::AppEntry]) -> bool {
+    let needle = app_name.trim().to_lowercase();
+    if needle.is_empty() {
+        return false;
+    }
+
+    // 1. Check open/minimized windows
+    let wins = list_taskbar_apps(HWND::default());
+    for w in &wins {
+        let title_l = w.title.to_lowercase();
+        let exe_l = w.short_label.to_lowercase();
+        if title_l.contains(&needle) || needle.contains(&title_l) || (!exe_l.is_empty() && needle.contains(&exe_l)) {
+            unsafe {
+                force_foreground(HWND(w.hwnd as *mut _), true);
+            }
+            return true;
+        }
+    }
+
+    // 2. Check system tray items (apps minimized to tray)
+    let tray_items = crate::tray::list_tray_items();
+    for t in &tray_items {
+        let tn = t.name.to_lowercase();
+        let stem = std::path::Path::new(&t.exe_path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_lowercase();
+        if tn.contains(&needle)
+            || needle.contains(&tn)
+            || (!stem.is_empty() && (needle.contains(&stem) || stem.contains(&needle)))
+        {
+            crate::tray::send_tray_click(t, crate::tray::TrayClick::DoubleLeft);
+            return true;
+        }
+    }
+
+    // 3. Fallback: launch matching Start Menu app
+    for a in launcher_apps {
+        let an = a.name.to_lowercase();
+        if an == needle || an.contains(&needle) || needle.contains(&an) {
+            crate::launcher::launch_app(&a.name, &a.path);
+            return true;
+        }
+    }
+    false
+}
