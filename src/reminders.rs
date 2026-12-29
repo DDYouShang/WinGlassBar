@@ -140,6 +140,51 @@ pub fn pop_due() -> Vec<Reminder> {
     due
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CnDayStatus {
+    Rest, // 法定放假
+    Work, // 调休上班
+}
+
+/// Official China State Council holiday & makeup workday schedule (2026–2027).
+pub fn cn_day_status(d: NaiveDate) -> Option<CnDayStatus> {
+    let (y, m, day) = (d.year(), d.month(), d.day());
+    match (y, m, day) {
+        // ===== 2026 放假 (休) =====
+        (2026, 1, 1..=3) => Some(CnDayStatus::Rest),       // 元旦
+        (2026, 2, 15..=23) => Some(CnDayStatus::Rest),     // 春节
+        (2026, 4, 4..=6) => Some(CnDayStatus::Rest),       // 清明节
+        (2026, 5, 1..=5) => Some(CnDayStatus::Rest),       // 劳动节
+        (2026, 6, 19..=21) => Some(CnDayStatus::Rest),     // 端午节
+        (2026, 9, 25..=27) => Some(CnDayStatus::Rest),     // 中秋节
+        (2026, 10, 1..=7) => Some(CnDayStatus::Rest),      // 国庆节
+        // ===== 2026 调休上班 (班) =====
+        (2026, 1, 4)
+        | (2026, 2, 14)
+        | (2026, 2, 28)
+        | (2026, 5, 9)
+        | (2026, 9, 20)
+        | (2026, 10, 10) => Some(CnDayStatus::Work),
+
+        // ===== 2027 放假 (休) =====
+        (2027, 1, 1..=3) => Some(CnDayStatus::Rest),       // 元旦
+        (2027, 2, 5..=13) => Some(CnDayStatus::Rest),      // 春节
+        (2027, 4, 3..=5) => Some(CnDayStatus::Rest),       // 清明节
+        (2027, 5, 1..=5) => Some(CnDayStatus::Rest),       // 劳动节 (5天)
+        (2027, 6, 9) => Some(CnDayStatus::Rest),           // 端午节
+        (2027, 9, 15) => Some(CnDayStatus::Rest),          // 中秋节
+        (2027, 10, 1..=7) => Some(CnDayStatus::Rest),      // 国庆节
+        // ===== 2027 调休上班 (班) =====
+        (2027, 1, 31)
+        | (2027, 2, 14)
+        | (2027, 5, 8)
+        | (2027, 9, 26)
+        | (2027, 10, 9) => Some(CnDayStatus::Work),
+
+        _ => None,
+    }
+}
+
 /// Built-in China statutory & major solar holidays (2025–2028)
 pub fn cn_holiday_name(d: NaiveDate) -> Option<&'static str> {
     let (y, m, day) = (d.year(), d.month(), d.day());

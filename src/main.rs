@@ -121,6 +121,14 @@ thread_local! {
 }
 
 fn main() {
+    if std::env::args().any(|a| a == "--uninstall") {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        config::uninstall_app(true);
+        return;
+    }
+
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);

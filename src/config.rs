@@ -281,6 +281,84 @@ pub fn apply_process_priority(high: bool) {
     }
 }
 
+/// Complete, zero-UAC uninstall: restores native bottom taskbar, removes autostart & font
+/// registrations, cleans local data (optionally user config), and schedules silent exe self-delete.
+pub fn uninstall_app(delete_config: bool) {
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    // 1. Restore native taskbar (bottom edge, auto-hide off)
+    crate::taskbar_ctrl::restore_native_taskbar();
+
+    // 2. Remove HKCU Run autostart entries & Scheduled Tasks
+    unsafe {
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, RUN_KEY_PATH, 0, KEY_WRITE, &mut hkey).is_ok() {
+            for val in [w!("WinGlassBar"), w!("GlassBar"), w!("NiriBarWin")] {
+                let _ = RegDeleteValueW(hkey, val);
+            }
+            let _ = RegCloseKey(hkey);
+        }
+
+        // 3. Remove embedded font registration
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            w!("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Fonts"),
+            0,
+            KEY_WRITE,
+            &mut hkey,
+        )
+        .is_ok()
+        {
+            let _ = RegDeleteValueW(hkey, w!("JetBrainsMono NFP (WinGlassBar)"));
+            let _ = RegCloseKey(hkey);
+        }
+        let _ = SendNotifyMessageW(HWND_BROADCAST, WM_FONTCHANGE, WPARAM(0), LPARAM(0));
+    }
+
+    for task in ["WinGlassBar", "GlassBar", "NiriBarWin"] {
+        let _ = Command::new("schtasks")
+            .args(["/Delete", "/TN", task, "/F"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+    }
+
+    // 4. Clean local data directory (font copy, etc.) & optionally user config directory
+    if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+        let base = PathBuf::from(local_app);
+        for d in ["WinGlassBar", "GlassBar"] {
+            let p = base.join(d);
+            if p.exists() {
+                let _ = fs::remove_dir_all(&p);
+            }
+        }
+    }
+    if delete_config {
+        let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+        let cfg_root = home.join(".config");
+        for d in ["WinGlassBar", "glassbar", "niri-bar-win"] {
+            let p = cfg_root.join(d);
+            if p.exists() {
+                let _ = fs::remove_dir_all(&p);
+            }
+        }
+    }
+
+    // 5. Restart Explorer so bottom taskbar returns cleanly
+    crate::taskbar_ctrl::restart_explorer_once();
+
+    // 6. Schedule silent self-delete of current executable after this process exits
+    if let Ok(exe) = std::env::current_exe() {
+        let exe_s = exe.to_string_lossy().to_string();
+        let cmd = format!("ping 127.0.0.1 -n 2 > nul & del /F /Q \"{}\"", exe_s);
+        let _ = Command::new("cmd")
+            .args(["/C", &cmd])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
+    }
+}
+
 pub fn config_path() -> PathBuf {
     config_dir().join("config.toml")
 }

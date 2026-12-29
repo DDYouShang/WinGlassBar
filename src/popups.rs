@@ -3,17 +3,23 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 use windows::core::w;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Input::Ime::{
+    ImmGetContext, ImmReleaseContext, ImmSetCandidateWindow, ImmSetCompositionWindow,
+    CANDIDATEFORM, CFS_CANDIDATEPOS, CFS_POINT, COMPOSITIONFORM,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_BACK, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, SetForegroundWindow,
-    ShowWindow, CS_HREDRAW, CS_VREDRAW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, WM_CHAR, WM_KEYDOWN,
-    WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN,
-    WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, LoadCursorW, RegisterClassW, SetCursor,
+    SetForegroundWindow, ShowWindow, CS_HREDRAW, CS_VREDRAW, IDC_ARROW, IDC_HAND, IDC_IBEAM,
+    SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, WM_CHAR, WM_IME_COMPOSITION, WM_IME_STARTCOMPOSITION,
+    WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_RBUTTONDOWN, WM_SETCURSOR, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::anim::Spring;
@@ -44,6 +50,7 @@ pub enum PopupKind {
     Power,
     ContextMenu,
     Settings,
+    ConfirmUninstall,
     AddReminder(String), // YYYY-MM-DD
 }
 
@@ -91,6 +98,13 @@ pub struct PopupManager {
     pub ql_tab: LauncherTab,
     pub ql_scroll: usize,
     pub ql_menu: Option<(usize, f32, f32)>,
+    pub ql_tab_spring: Spring,
+    pub ql_sel_spring: Spring,
+    pub ql_focus_spring: Spring,
+    pub ql_anim_dirty: bool,
+    pub ql_caret_x: f32,
+    pub ql_caret_y: f32,
+    pub ql_caret_reset: Instant,
     // Calendar state
     pub cal_year: i32,
     pub cal_month: u32,
@@ -103,6 +117,7 @@ pub struct PopupManager {
     pub audio_devices: Vec<AudioDeviceItem>,
     // Settings backup for Cancel
     pub settings_backup: Option<AppConfig>,
+    pub uninstall_delete_cfg: bool,
     // Toast stack
     pub toasts: Vec<ActiveToast>,
     pub pending_action: PopupAction,
@@ -184,6 +199,44 @@ unsafe extern "system" fn popup_wnd_proc(
     let pm = &mut *ptr;
 
     match msg {
+        WM_SETCURSOR => {
+            let cursor_id = match pm.kind {
+                PopupKind::QuickLaunch => {
+                    if pm.hover_y >= 14.0 && pm.hover_y <= 50.0 && pm.hover_x >= 14.0 && pm.hover_x <= pm.w as f32 - 14.0 {
+                        IDC_IBEAM
+                    } else if pm.hits.iter().any(|h| rect_contains(h.rect, pm.hover_x, pm.hover_y)) {
+                        IDC_HAND
+                    } else {
+                        IDC_ARROW
+                    }
+                }
+                PopupKind::AddReminder(_) => {
+                    if pm.hover_y >= 48.0 && pm.hover_y <= 122.0 && pm.hover_x >= 16.0 && pm.hover_x <= pm.w as f32 - 16.0 {
+                        IDC_IBEAM
+                    } else if pm.hits.iter().any(|h| rect_contains(h.rect, pm.hover_x, pm.hover_y)) {
+                        IDC_HAND
+                    } else {
+                        IDC_ARROW
+                    }
+                }
+                _ => {
+                    if pm.hits.iter().any(|h| rect_contains(h.rect, pm.hover_x, pm.hover_y)) {
+                        IDC_HAND
+                    } else {
+                        IDC_ARROW
+                    }
+                }
+            };
+            if let Ok(cur) = LoadCursorW(None, cursor_id) {
+                let _ = SetCursor(cur);
+                return LRESULT(1);
+            }
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
+        WM_IME_STARTCOMPOSITION | WM_IME_COMPOSITION => {
+            pm.sync_ime_position();
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
         WM_MOUSEMOVE => {
             let x = (lparam.0 & 0xFFFF) as i16 as f32 / pm.dpi_scale;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / pm.dpi_scale;
@@ -213,23 +266,47 @@ unsafe extern "system" fn popup_wnd_proc(
             return LRESULT(0);
         }
         WM_MOUSEWHEEL => {
-            if pm.kind == PopupKind::QuickLaunch {
-                pm.ql_menu = None;
-                let delta = ((wparam.0 >> 16) as i16) as i32;
-                let total = filter_apps_for_tab(&pm.apps, pm.ql_tab, &pm.query).len();
-                let max_scroll = total.saturating_sub(9);
-                if delta > 0 {
-                    pm.ql_scroll = pm.ql_scroll.saturating_sub(2);
-                } else {
-                    pm.ql_scroll = (pm.ql_scroll + 2).min(max_scroll);
+            let delta = ((wparam.0 >> 16) as i16) as i32;
+            match pm.kind {
+                PopupKind::QuickLaunch => {
+                    pm.ql_menu = None;
+                    let total = filter_apps_for_tab(&pm.apps, pm.ql_tab, &pm.query).len();
+                    let max_scroll = total.saturating_sub(9);
+                    if delta > 0 {
+                        pm.ql_scroll = pm.ql_scroll.saturating_sub(2);
+                    } else {
+                        pm.ql_scroll = (pm.ql_scroll + 2).min(max_scroll);
+                    }
+                    trigger_redraw();
                 }
-                trigger_redraw();
+                PopupKind::Calendar => {
+                    if delta > 0 {
+                        if pm.cal_month == 1 {
+                            pm.cal_month = 12;
+                            pm.cal_year -= 1;
+                        } else {
+                            pm.cal_month -= 1;
+                        }
+                    } else if delta < 0 {
+                        if pm.cal_month == 12 {
+                            pm.cal_month = 1;
+                            pm.cal_year += 1;
+                        } else {
+                            pm.cal_month += 1;
+                        }
+                    }
+                    trigger_redraw();
+                }
+                _ => {}
             }
             return LRESULT(0);
         }
         WM_KILLFOCUS => {
-            // Keep Settings and AddReminder open until user explicitly saves/cancels
-            if !matches!(pm.kind, PopupKind::Settings | PopupKind::AddReminder(_)) {
+            // Keep Settings, ConfirmUninstall and AddReminder open until user explicitly saves/cancels
+            if !matches!(
+                pm.kind,
+                PopupKind::Settings | PopupKind::ConfirmUninstall | PopupKind::AddReminder(_)
+            ) {
                 pm.close();
                 trigger_redraw();
             }
@@ -278,6 +355,8 @@ unsafe extern "system" fn popup_wnd_proc(
                         pm.query.pop();
                         pm.selected_idx = 0;
                         pm.ql_scroll = 0;
+                        pm.ql_caret_reset = Instant::now();
+                        pm.sync_ime_position();
                         trigger_redraw();
                     } else if vk == VK_RETURN.0 {
                         if let Some(app) = filtered.get(pm.selected_idx).or_else(|| filtered.first())
@@ -321,6 +400,8 @@ unsafe extern "system" fn popup_wnd_proc(
                             pm.query.push(c);
                             pm.selected_idx = 0;
                             pm.ql_scroll = 0;
+                            pm.ql_caret_reset = Instant::now();
+                            pm.sync_ime_position();
                             trigger_redraw();
                         }
                         PopupKind::AddReminder(_) => {
@@ -415,6 +496,13 @@ impl PopupManager {
                 ql_tab: LauncherTab::All,
                 ql_scroll: 0,
                 ql_menu: None,
+                ql_tab_spring: Spring::new(0.0, 960.0, 0.92),
+                ql_sel_spring: Spring::new(0.0, 1100.0, 0.95),
+                ql_focus_spring: Spring::new(0.0, 820.0, 0.95),
+                ql_anim_dirty: false,
+                ql_caret_x: 46.0,
+                ql_caret_y: 44.0,
+                ql_caret_reset: Instant::now(),
                 cal_year: today.year(),
                 cal_month: today.month(),
                 selected_date: today,
@@ -424,6 +512,7 @@ impl PopupManager {
                 tray_items: Vec::new(),
                 audio_devices: Vec::new(),
                 settings_backup: None,
+                uninstall_delete_cfg: false,
                 toasts: Vec::new(),
                 pending_action: PopupAction::None,
                 dragging_slider: None,
@@ -437,6 +526,40 @@ impl PopupManager {
                 notif_group_y: HashMap::new(),
                 notif_anim_dirty: false,
             }
+        }
+    }
+
+    pub fn sync_ime_position(&self) {
+        let (cx, cy) = match self.kind {
+            PopupKind::QuickLaunch => (
+                (self.ql_caret_x * self.dpi_scale).round() as i32,
+                (self.ql_caret_y * self.dpi_scale).round() as i32,
+            ),
+            PopupKind::AddReminder(_) => (
+                (30.0 * self.dpi_scale).round() as i32,
+                ((if self.add_rem_focus_time { 122.0 } else { 80.0 }) * self.dpi_scale).round()
+                    as i32,
+            ),
+            _ => return,
+        };
+        unsafe {
+            let himc = ImmGetContext(self.hwnd);
+            if himc.0.is_null() {
+                return;
+            }
+            let comp = COMPOSITIONFORM {
+                dwStyle: CFS_POINT,
+                ptCurrentPos: POINT { x: cx, y: cy - (20.0 * self.dpi_scale).round() as i32 },
+                ..Default::default()
+            };
+            let _ = ImmSetCompositionWindow(himc, &comp);
+            let cand = CANDIDATEFORM {
+                dwStyle: CFS_CANDIDATEPOS,
+                ptCurrentPos: POINT { x: cx, y: cy + 4 },
+                ..Default::default()
+            };
+            let _ = ImmSetCandidateWindow(himc, &cand);
+            let _ = ImmReleaseContext(self.hwnd, himc);
         }
     }
 
@@ -481,10 +604,25 @@ impl PopupManager {
                 } else {
                     LauncherTab::All
                 };
+                let tab_x = match self.ql_tab {
+                    LauncherTab::Frequent => 14.0,
+                    LauncherTab::Pinned => 90.0,
+                    LauncherTab::All => 166.0,
+                };
+                self.ql_tab_spring.snap(tab_x);
+                self.ql_sel_spring.snap(96.0);
+                self.ql_focus_spring = Spring::new(0.0, 820.0, 0.95);
+                self.ql_focus_spring.set_target(1.0);
+                self.ql_caret_reset = Instant::now();
+                self.ql_anim_dirty = true;
                 (620, 480)
             }
             PopupKind::Calendar => {
-                let rems = reminders::list_for_date(&self.selected_date.format("%Y-%m-%d").to_string());
+                let today = Local::now().date_naive();
+                self.cal_year = today.year();
+                self.cal_month = today.month();
+                self.selected_date = today;
+                let rems = reminders::list_for_date(&today.format("%Y-%m-%d").to_string());
                 let extra = if rems.is_empty() { 0 } else { 40 + (rems.len().min(4) as i32) * 34 };
                 (400, 276 + extra)
             }
@@ -502,6 +640,10 @@ impl PopupManager {
                 self.settings_backup = Some(cfg.clone());
                 (440, 624)
             }
+            PopupKind::ConfirmUninstall => {
+                self.uninstall_delete_cfg = false;
+                (400, 206)
+            }
             PopupKind::AddReminder(_) => {
                 self.add_rem_text.clear();
                 self.add_rem_time.clear();
@@ -516,13 +658,13 @@ impl PopupManager {
         let phys_w = (w as f32 * self.dpi_scale).round() as i32;
         let phys_y_center = (160.0 * self.dpi_scale).round() as i32;
         self.x = match kind {
-            PopupKind::QuickLaunch | PopupKind::Power | PopupKind::Settings | PopupKind::AddReminder(_) => {
+            PopupKind::QuickLaunch | PopupKind::Power | PopupKind::Settings | PopupKind::ConfirmUninstall | PopupKind::AddReminder(_) => {
                 (screen_w - phys_w) / 2
             }
             _ => x.clamp(8, (screen_w - phys_w - 8).max(8)),
         };
         self.y = match kind {
-            PopupKind::QuickLaunch | PopupKind::Power | PopupKind::Settings | PopupKind::AddReminder(_) => {
+            PopupKind::QuickLaunch | PopupKind::Power | PopupKind::Settings | PopupKind::ConfirmUninstall | PopupKind::AddReminder(_) => {
                 phys_y_center
             }
             _ => y,
@@ -615,6 +757,9 @@ impl PopupManager {
             return true;
         }
         if self.kind == PopupKind::Notifications && (self.notif_anim_dirty || !self.notif_exit.is_empty()) {
+            return true;
+        }
+        if self.kind == PopupKind::QuickLaunch {
             return true;
         }
         for t in &self.toasts {
@@ -814,6 +959,10 @@ impl PopupManager {
         let mut n_exit = std::mem::take(&mut self.notif_exit);
         let mut n_gy = std::mem::take(&mut self.notif_group_y);
         let mut n_dirty = false;
+        let mut ql_dirty = false;
+        let mut ql_tab_sp = self.ql_tab_spring;
+        let mut ql_sel_sp = self.ql_sel_spring;
+        let mut ql_focus_sp = self.ql_focus_spring;
         let mut finished_notif_ids: Vec<u32> = Vec::new();
         for (&nid, sp) in n_exit.iter_mut() {
             if sp.step(dt, 0.008) {
@@ -850,13 +999,28 @@ impl PopupManager {
 
             match &kind {
                 PopupKind::QuickLaunch => {
-                    // Search bar
+                    // Animated search box focus border + subtle highlight fill + search icon
+                    ql_focus_sp.set_target(1.0);
+                    if ql_focus_sp.step(dt, 0.008) {
+                        ql_dirty = true;
+                    }
+                    let f = ql_focus_sp.value.clamp(0.0, 1.0);
+                    let search_r = D2D_RECT_F { left: 14.0, top: 14.0, right: w - 14.0, bottom: 50.0 };
+                    let search_hov = rect_contains(search_r, hx, hy);
                     draw_rounded_box(
                         rt,
-                        D2D_RECT_F { left: 14.0, top: 14.0, right: w - 14.0, bottom: 50.0 },
+                        search_r,
                         10.0,
-                        rgba(255, 255, 255, 0.08),
-                        Some((rgba(255, 255, 255, 0.10), 1.0)),
+                        rgba(255, 255, 255, 0.07 + 0.04 * f + if search_hov { 0.02 } else { 0.0 }),
+                        Some((rgba(255, 255, 255, 0.12 + 0.24 * f), 1.0 + 0.35 * f)),
+                    );
+                    let fmt_search_ic = d2d.make_format("JetBrainsMono NFP", 13.0, FontWeight::Normal, TextAlign::Center, false);
+                    draw_text(
+                        rt,
+                        "\u{f002}",
+                        &fmt_search_ic,
+                        D2D_RECT_F { left: 20.0, top: 14.0, right: 44.0, bottom: 50.0 },
+                        rgba(245, 247, 250, 0.55 + 0.30 * f),
                     );
                     let display = if self.query.is_empty() {
                         "输入关键词搜索应用"
@@ -864,40 +1028,89 @@ impl PopupManager {
                         &self.query
                     };
                     let col = if self.query.is_empty() {
-                        rgba(245, 247, 250, 0.50)
+                        rgba(245, 247, 250, 0.48)
                     } else {
                         rgba(255, 255, 255, 0.98)
                     };
-                    draw_text(rt, display, &fmt_ui, D2D_RECT_F { left: 26.0, top: 14.0, right: w - 24.0, bottom: 50.0 }, col);
+                    draw_text(rt, display, &fmt_ui, D2D_RECT_F { left: 46.0, top: 14.0, right: w - 24.0, bottom: 50.0 }, col);
+                    // Smooth blinking focus caret (stays solid for 550ms after typing, then blinks cleanly)
+                    let caret_x = if self.query.is_empty() {
+                        45.0
+                    } else {
+                        let (qw, _) = d2d.measure_text(&self.query, &fmt_ui, w - 80.0);
+                        (47.0 + qw).min(w - 22.0)
+                    };
+                    self.ql_caret_x = caret_x;
+                    self.ql_caret_y = 44.0;
+                    let elapsed = self.ql_caret_reset.elapsed().as_secs_f32();
+                    let cycle = elapsed % 1.06;
+                    let blink_alpha = if cycle < 0.50 {
+                        1.0
+                    } else if cycle < 0.58 {
+                        1.0 - (cycle - 0.50) / 0.08
+                    } else if cycle < 0.98 {
+                        0.0
+                    } else {
+                        (cycle - 0.98) / 0.08
+                    };
+                    if blink_alpha > 0.02 {
+                        draw_rounded_box(
+                            rt,
+                            D2D_RECT_F { left: caret_x, top: 22.0, right: caret_x + 2.0, bottom: 42.0 },
+                            1.0,
+                            rgba(255, 255, 255, 0.96 * blink_alpha),
+                            None,
+                        );
+                    }
 
-                    // 3 Tabs: 常用 / 固定 / 全部
+                    // 3 Tabs: 常用 / 固定 / 全部 with sliding spring indicator
                     let tabs = [
                         (LauncherTab::Frequent, "常用", "ql_tab:frequent"),
                         (LauncherTab::Pinned, "固定", "ql_tab:pinned"),
                         (LauncherTab::All, "全部", "ql_tab:all"),
                     ];
-                    for (idx, (t, label, tag)) in tabs.iter().enumerate() {
+                    let target_tab_x = match self.ql_tab {
+                        LauncherTab::Frequent => 14.0,
+                        LauncherTab::Pinned => 90.0,
+                        LauncherTab::All => 166.0,
+                    };
+                    ql_tab_sp.set_target(target_tab_x);
+                    if ql_tab_sp.step(dt, 0.35) {
+                        ql_dirty = true;
+                    }
+                    // Base subtle pills
+                    for (idx, (_t, _label, _tag)) in tabs.iter().enumerate() {
                         let tx = 14.0 + idx as f32 * 76.0;
                         let tr = D2D_RECT_F { left: tx, top: 58.0, right: tx + 68.0, bottom: 86.0 };
-                        let active = self.query.is_empty() && self.ql_tab == *t;
                         let hov = rect_contains(tr, hx, hy);
                         draw_rounded_box(
                             rt,
                             tr,
                             8.0,
-                            if active {
-                                rgba(255, 255, 255, 0.22)
-                            } else if hov {
-                                rgba(255, 255, 255, 0.11)
-                            } else {
-                                rgba(255, 255, 255, 0.05)
-                            },
-                            if active {
-                                Some((rgba(255, 255, 255, 0.32), 1.0))
-                            } else {
-                                None
-                            },
+                            if hov { rgba(255, 255, 255, 0.10) } else { rgba(255, 255, 255, 0.04) },
+                            None,
                         );
+                    }
+                    // Sliding active indicator pill
+                    if self.query.is_empty() {
+                        let ind_r = D2D_RECT_F {
+                            left: ql_tab_sp.value,
+                            top: 58.0,
+                            right: ql_tab_sp.value + 68.0,
+                            bottom: 86.0,
+                        };
+                        draw_rounded_box(
+                            rt,
+                            ind_r,
+                            8.0,
+                            rgba(255, 255, 255, 0.22),
+                            Some((rgba(255, 255, 255, 0.30), 1.0)),
+                        );
+                    }
+                    for (idx, (t, label, tag)) in tabs.iter().enumerate() {
+                        let tx = 14.0 + idx as f32 * 76.0;
+                        let tr = D2D_RECT_F { left: tx, top: 58.0, right: tx + 68.0, bottom: 86.0 };
+                        let active = self.query.is_empty() && self.ql_tab == *t;
                         draw_text(
                             rt,
                             label,
@@ -931,13 +1144,35 @@ impl PopupManager {
                             rgba(245, 247, 250, 0.55),
                         );
                     } else {
+                        // Sliding spring highlight behind the selected row
+                        let vis_sel = if self.selected_idx >= scroll && self.selected_idx < scroll + page_size {
+                            Some(self.selected_idx - scroll)
+                        } else {
+                            None
+                        };
+                        if let Some(sel_row) = vis_sel {
+                            let target_ry = 96.0 + sel_row as f32 * 38.0;
+                            ql_sel_sp.set_target(target_ry);
+                            if ql_sel_sp.step(dt, 0.35) {
+                                ql_dirty = true;
+                            }
+                            draw_rounded_box(
+                                rt,
+                                D2D_RECT_F {
+                                    left: 14.0,
+                                    top: ql_sel_sp.value,
+                                    right: w - 14.0,
+                                    bottom: ql_sel_sp.value + 34.0,
+                                },
+                                8.0,
+                                rgba(255, 255, 255, 0.16),
+                                None,
+                            );
+                        }
                         for (row, (abs_i, app)) in filtered.iter().enumerate().skip(scroll).take(page_size).enumerate() {
                             let ry = 96.0 + row as f32 * 38.0;
                             let r = D2D_RECT_F { left: 14.0, top: ry, right: w - 14.0, bottom: ry + 34.0 };
                             let active = abs_i == self.selected_idx;
-                            if active {
-                                draw_rounded_box(rt, r, 8.0, rgba(255, 255, 255, 0.16), None);
-                            }
                             if let Some(icon) = get_app_icon(&app.path) {
                                 draw_bgra_image(
                                     rt,
@@ -1051,6 +1286,16 @@ impl PopupManager {
                     draw_text(rt, &self.selected_date.day().to_string(), &fmt_big, D2D_RECT_F { left: 10.0, top: 84.0, right: 112.0, bottom: 144.0 }, rgba(255, 255, 255, 1.0));
                     if let Some(hol) = reminders::cn_holiday_name(self.selected_date) {
                         draw_text(rt, hol, &fmt_ui_c, D2D_RECT_F { left: 10.0, top: 150.0, right: 112.0, bottom: 172.0 }, rgba(255, 154, 162, 0.98));
+                    } else if cfg.clock.show_holidays {
+                        match reminders::cn_day_status(self.selected_date) {
+                            Some(reminders::CnDayStatus::Rest) => {
+                                draw_text(rt, "法定休假", &fmt_small_c, D2D_RECT_F { left: 10.0, top: 150.0, right: 112.0, bottom: 172.0 }, rgba(110, 231, 183, 0.95));
+                            }
+                            Some(reminders::CnDayStatus::Work) => {
+                                draw_text(rt, "调休上班", &fmt_small_c, D2D_RECT_F { left: 10.0, top: 150.0, right: 112.0, bottom: 172.0 }, rgba(251, 191, 36, 0.95));
+                            }
+                            None => {}
+                        }
                     }
                     // Prev / Next month buttons
                     let prev_r = D2D_RECT_F { left: 18.0, top: 196.0, right: 56.0, bottom: 222.0 };
@@ -1087,6 +1332,11 @@ impl PopupManager {
                         let is_sel = d == self.selected_date;
                         let hol_name = if cfg.clock.show_holidays {
                             reminders::cn_holiday_name(d)
+                        } else {
+                            None
+                        };
+                        let day_status = if cfg.clock.show_holidays {
+                            reminders::cn_day_status(d)
                         } else {
                             None
                         };
@@ -1133,14 +1383,86 @@ impl PopupManager {
                                 D2D_RECT_F { left: cx - 1.0, top: cy + 18.0, right: cx + 35.0, bottom: cy + 32.0 },
                                 hcol,
                             );
+                        } else if let Some(st) = day_status {
+                            draw_text(
+                                rt,
+                                &d.day().to_string(),
+                                &fmt_ui_c,
+                                D2D_RECT_F { left: cx, top: cy + 1.0, right: cx + 34.0, bottom: cy + 18.0 },
+                                tcol,
+                            );
+                            let (badge, bcol) = match st {
+                                reminders::CnDayStatus::Rest => (
+                                    "休",
+                                    if is_sel {
+                                        rgba(16, 130, 90, 0.95)
+                                    } else if !in_month {
+                                        rgba(110, 231, 183, 0.48)
+                                    } else {
+                                        rgba(110, 231, 183, 0.95)
+                                    },
+                                ),
+                                reminders::CnDayStatus::Work => (
+                                    "班",
+                                    if is_sel {
+                                        rgba(180, 110, 10, 0.95)
+                                    } else if !in_month {
+                                        rgba(251, 191, 36, 0.48)
+                                    } else {
+                                        rgba(251, 191, 36, 0.95)
+                                    },
+                                ),
+                            };
+                            draw_text(
+                                rt,
+                                badge,
+                                &fmt_hol,
+                                D2D_RECT_F { left: cx - 1.0, top: cy + 18.0, right: cx + 35.0, bottom: cy + 32.0 },
+                                bcol,
+                            );
                         } else {
                             draw_text(rt, &d.day().to_string(), &fmt_ui_c, cell, tcol);
                         }
 
+                        // If a festival day is ALSO a statutory rest/work day, show tiny corner badge
+                        if is_hol {
+                            if let Some(st) = day_status {
+                                let (badge, bcol) = match st {
+                                    reminders::CnDayStatus::Rest => (
+                                        "休",
+                                        if is_sel {
+                                            rgba(16, 130, 90, 0.95)
+                                        } else if !in_month {
+                                            rgba(110, 231, 183, 0.48)
+                                        } else {
+                                            rgba(110, 231, 183, 0.95)
+                                        },
+                                    ),
+                                    reminders::CnDayStatus::Work => (
+                                        "班",
+                                        if is_sel {
+                                            rgba(180, 110, 10, 0.95)
+                                        } else if !in_month {
+                                            rgba(251, 191, 36, 0.48)
+                                        } else {
+                                            rgba(251, 191, 36, 0.95)
+                                        },
+                                    ),
+                                };
+                                draw_text(
+                                    rt,
+                                    badge,
+                                    &fmt_hol,
+                                    D2D_RECT_F { left: cx + 22.0, top: cy + 0.0, right: cx + 34.0, bottom: cy + 12.0 },
+                                    bcol,
+                                );
+                            }
+                        }
+
                         if has_rem {
                             let dot = if is_sel { rgba(20, 22, 30, 0.9) } else { rgba(255, 154, 162, 1.0) };
-                            if is_hol {
-                                draw_circle(rt, cx + 28.5, cy + 5.5, 2.2, dot);
+                            if is_hol || day_status.is_some() {
+                                draw_circle(rt, cx + 5.5, cy + 5.5, 2.2, dot);
                             } else {
                                 draw_circle(rt, cx + 17.0, cy + 27.5, 2.2, dot);
                             }
@@ -1684,20 +2006,84 @@ impl PopupManager {
                         new_hits.push(HitZone { rect: D2D_RECT_F { left: mx, top: my, right: mx + 190.0, bottom: my + 26.0 }, tag: (*tag).into() });
                     }
 
-                    // Footer: Reset / Cancel / Save
+                    // Footer: Reset / Uninstall / Cancel / Save
                     let fy = h - 48.0;
-                    let reset_r = D2D_RECT_F { left: 20.0, top: fy, right: 124.0, bottom: fy + 32.0 };
+                    let reset_r = D2D_RECT_F { left: 20.0, top: fy, right: 118.0, bottom: fy + 32.0 };
+                    let uninst_r = D2D_RECT_F { left: 126.0, top: fy, right: 184.0, bottom: fy + 32.0 };
                     let cancel_r = D2D_RECT_F { left: w - 180.0, top: fy, right: w - 114.0, bottom: fy + 32.0 };
                     let save_r = D2D_RECT_F { left: w - 106.0, top: fy, right: w - 20.0, bottom: fy + 32.0 };
                     draw_rounded_box(rt, reset_r, 8.0, rgba(255, 255, 255, 0.10), None);
+                    draw_rounded_box(
+                        rt,
+                        uninst_r,
+                        8.0,
+                        if rect_contains(uninst_r, hx, hy) { rgba(255, 154, 162, 0.28) } else { rgba(255, 154, 162, 0.14) },
+                        None,
+                    );
                     draw_rounded_box(rt, cancel_r, 8.0, rgba(255, 255, 255, 0.10), None);
                     draw_rounded_box(rt, save_r, 8.0, rgba(245, 247, 250, 0.92), None);
                     draw_text(rt, "恢复默认设置", &fmt_ui_c, reset_r, rgba(245, 247, 250, 0.9));
+                    draw_text(rt, "卸载", &fmt_ui_c, uninst_r, rgba(255, 154, 162, 0.98));
                     draw_text(rt, "取消", &fmt_ui_c, cancel_r, rgba(245, 247, 250, 0.9));
                     draw_text(rt, "保存并应用", &fmt_ui_c, save_r, rgba(20, 22, 30, 1.0));
                     new_hits.push(HitZone { rect: reset_r, tag: "set_reset".into() });
+                    new_hits.push(HitZone { rect: uninst_r, tag: "set_uninstall".into() });
                     new_hits.push(HitZone { rect: cancel_r, tag: "set_cancel".into() });
                     new_hits.push(HitZone { rect: save_r, tag: "set_save".into() });
+                }
+                PopupKind::ConfirmUninstall => {
+                    let fmt_wrap = d2d.make_format("Microsoft YaHei UI", 12.0, FontWeight::Normal, TextAlign::Left, true);
+                    draw_text(
+                        rt,
+                        "卸载 WinGlassBar",
+                        &fmt_title,
+                        D2D_RECT_F { left: 22.0, top: 18.0, right: w - 22.0, bottom: 44.0 },
+                        rgba(255, 154, 162, 0.98),
+                    );
+                    draw_text(
+                        rt,
+                        "将自动恢复系统底部任务栏、移除开机自启与字体注册，并在退出后删除程序文件。",
+                        &fmt_wrap,
+                        D2D_RECT_F { left: 22.0, top: 52.0, right: w - 22.0, bottom: 96.0 },
+                        rgba(245, 247, 250, 0.86),
+                    );
+
+                    let opt_r = D2D_RECT_F { left: 22.0, top: 108.0, right: w - 22.0, bottom: 138.0 };
+                    let chk_r = D2D_RECT_F { left: 22.0, top: 113.0, right: 40.0, bottom: 131.0 };
+                    draw_rounded_box(
+                        rt,
+                        chk_r,
+                        5.0,
+                        if self.uninstall_delete_cfg { rgba(255, 154, 162, 0.92) } else { rgba(255, 255, 255, 0.14) },
+                        None,
+                    );
+                    if self.uninstall_delete_cfg {
+                        draw_text(rt, "✓", &fmt_ui_c, chk_r, rgba(20, 22, 30, 1.0));
+                    }
+                    draw_text(
+                        rt,
+                        "同时删除本地配置、备忘与常用记录",
+                        &fmt_ui,
+                        D2D_RECT_F { left: 48.0, top: 108.0, right: w - 22.0, bottom: 138.0 },
+                        rgba(245, 247, 250, 0.92),
+                    );
+                    new_hits.push(HitZone { rect: opt_r, tag: "uninst_toggle_cfg".into() });
+
+                    let fy = h - 48.0;
+                    let cancel_r = D2D_RECT_F { left: w - 182.0, top: fy, right: w - 112.0, bottom: fy + 32.0 };
+                    let ok_r = D2D_RECT_F { left: w - 104.0, top: fy, right: w - 22.0, bottom: fy + 32.0 };
+                    draw_rounded_box(rt, cancel_r, 8.0, rgba(255, 255, 255, 0.10), None);
+                    draw_rounded_box(
+                        rt,
+                        ok_r,
+                        8.0,
+                        if rect_contains(ok_r, hx, hy) { rgba(255, 130, 140, 1.0) } else { rgba(255, 154, 162, 0.92) },
+                        None,
+                    );
+                    draw_text(rt, "取消", &fmt_ui_c, cancel_r, rgba(245, 247, 250, 0.92));
+                    draw_text(rt, "确认卸载", &fmt_ui_c, ok_r, rgba(20, 22, 30, 1.0));
+                    new_hits.push(HitZone { rect: cancel_r, tag: "uninst_cancel".into() });
+                    new_hits.push(HitZone { rect: ok_r, tag: "uninst_confirm".into() });
                 }
                 PopupKind::None => {}
             }
@@ -1708,6 +2094,10 @@ impl PopupManager {
         self.notif_exit = n_exit;
         self.notif_group_y = n_gy;
         self.notif_anim_dirty = n_dirty;
+        self.ql_tab_spring = ql_tab_sp;
+        self.ql_sel_spring = ql_sel_sp;
+        self.ql_focus_spring = ql_focus_sp;
+        self.ql_anim_dirty = ql_dirty;
         self.hits = new_hits;
     }
 
@@ -1963,6 +2353,17 @@ impl PopupManager {
         } else if tag == "set_reset" {
             *cfg = AppConfig::default();
             self.pending_action = PopupAction::ConfigChanged;
+        } else if tag == "set_uninstall" {
+            self.toggle(PopupKind::ConfirmUninstall, 0, 180, screen_w, cfg);
+        } else if tag == "uninst_toggle_cfg" {
+            self.uninstall_delete_cfg = !self.uninstall_delete_cfg;
+        } else if tag == "uninst_cancel" {
+            self.close();
+        } else if tag == "uninst_confirm" {
+            let del_cfg = self.uninstall_delete_cfg;
+            self.close_immediate();
+            crate::config::uninstall_app(del_cfg);
+            self.pending_action = PopupAction::ExitApp;
         } else if tag == "set_cancel" {
             if let Some(bak) = self.settings_backup.take() {
                 *cfg = bak;
