@@ -1,6 +1,20 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Graphics::Gdi::AddFontResourceW;
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
+    HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_SZ,
+};
+use windows::Win32::System::Threading::{
+    GetCurrentProcess, SetPriorityClass, ABOVE_NORMAL_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS,
+};
+use windows::Win32::UI::WindowsAndMessaging::{SendNotifyMessageW, HWND_BROADCAST, WM_FONTCHANGE};
+
+const EMBEDDED_MONO_FONT: &[u8] = include_bytes!("../assets/WinGlassBarMono.ttf");
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -12,11 +26,17 @@ pub struct AppConfig {
     pub pill_radius: f32,
     pub hide_native_taskbar: bool,
     pub align_taskbar_top: bool,
+    pub high_priority: bool,
     pub modules: ModulesConfig,
     pub toast: ToastConfig,
     pub clock: ClockConfig,
     pub quick_launch_hotkey: String,
     pub pinned_tray_apps: Vec<String>,
+    pub tray_order: Vec<String>,
+    pub free_pill_layout: bool,
+    pub left_order: Vec<String>,
+    pub right_order: Vec<String>,
+    pub free_pill_x: HashMap<String, f32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -107,18 +127,158 @@ impl Default for AppConfig {
             pill_radius: 12.0,
             hide_native_taskbar: true,
             align_taskbar_top: true,
+            high_priority: true,
             modules: ModulesConfig::default(),
             toast: ToastConfig::default(),
             clock: ClockConfig::default(),
             quick_launch_hotkey: "ctrl+alt+space".to_string(),
             pinned_tray_apps: vec!["QQ".to_string(), "网易云音乐".to_string()],
+            tray_order: Vec::new(),
+            free_pill_layout: false,
+            left_order: vec!["quick_launch".into(), "taskbar".into()],
+            right_order: vec![
+                "media".into(),
+                "cpu".into(),
+                "memory".into(),
+                "language".into(),
+                "volume".into(),
+                "systray".into(),
+                "notifications".into(),
+                "power".into(),
+            ],
+            free_pill_x: HashMap::new(),
         }
     }
 }
 
 pub fn config_dir() -> PathBuf {
     let base = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
-    base.join(".config").join("niri-bar-win")
+    let new_dir = base.join(".config").join("WinGlassBar");
+    if !new_dir.exists() {
+        for legacy in ["glassbar", "niri-bar-win"] {
+            let old_dir = base.join(".config").join(legacy);
+            if old_dir.exists() {
+                let _ = fs::create_dir_all(&new_dir);
+                if let Ok(rd) = fs::read_dir(&old_dir) {
+                    for entry in rd.flatten() {
+                        let p = entry.path();
+                        if p.is_file() {
+                            if let Some(fname) = p.file_name() {
+                                let _ = fs::copy(&p, new_dir.join(fname));
+                            }
+                        }
+                    }
+                }
+                break;
+            }
+        }
+    }
+    new_dir
+}
+
+/// Ensure our subsetted JetBrainsMono NFP icon+mono font (67 KB) is registered for the current user
+/// so icons render identically on any Windows 11 PC without installing any external fonts.
+pub fn ensure_embedded_font() {
+    let local_app = std::env::var("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| config_dir());
+    let font_dir = local_app.join("WinGlassBar");
+    let _ = fs::create_dir_all(&font_dir);
+    let font_path = font_dir.join("WinGlassBarMono.ttf");
+
+    let needs_write = match fs::metadata(&font_path) {
+        Ok(m) => m.len() as usize != EMBEDDED_MONO_FONT.len(),
+        Err(_) => true,
+    };
+    if needs_write {
+        let _ = fs::write(&font_path, EMBEDDED_MONO_FONT);
+    }
+
+    let wide_path: Vec<u16> = font_path
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            w!("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Fonts"),
+            0,
+            KEY_WRITE,
+            &mut hkey,
+        )
+        .is_ok()
+        {
+            let bytes = std::slice::from_raw_parts(
+                wide_path.as_ptr() as *const u8,
+                wide_path.len() * 2,
+            );
+            let _ = RegSetValueExW(
+                hkey,
+                w!("JetBrainsMono NFP (WinGlassBar)"),
+                0,
+                REG_SZ,
+                Some(bytes),
+            );
+            let _ = RegCloseKey(hkey);
+        }
+        if AddFontResourceW(PCWSTR(wide_path.as_ptr())) > 0 {
+            let _ = SendNotifyMessageW(HWND_BROADCAST, WM_FONTCHANGE, WPARAM(0), LPARAM(0));
+            let _ = HWND::default();
+        }
+    }
+}
+
+const RUN_KEY_PATH: PCWSTR = w!("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run");
+const RUN_VALUE_NAME: PCWSTR = w!("WinGlassBar");
+
+pub fn is_autostart_enabled() -> bool {
+    unsafe {
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, RUN_KEY_PATH, 0, KEY_READ, &mut hkey).is_err() {
+            return false;
+        }
+        let mut len: u32 = 0;
+        let exists = RegQueryValueExW(hkey, RUN_VALUE_NAME, None, None, None, Some(&mut len)).is_ok()
+            && len > 2;
+        let _ = RegCloseKey(hkey);
+        exists
+    }
+}
+
+pub fn set_autostart_enabled(enable: bool) {
+    unsafe {
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, RUN_KEY_PATH, 0, KEY_WRITE, &mut hkey).is_err() {
+            return;
+        }
+        if enable {
+            if let Ok(exe) = std::env::current_exe() {
+                let cmd = format!("\"{}\"", exe.to_string_lossy());
+                let wide: Vec<u16> = cmd.encode_utf16().chain(std::iter::once(0)).collect();
+                let bytes = std::slice::from_raw_parts(
+                    wide.as_ptr() as *const u8,
+                    wide.len() * 2,
+                );
+                let _ = RegSetValueExW(hkey, RUN_VALUE_NAME, 0, REG_SZ, Some(bytes));
+            }
+        } else {
+            let _ = RegDeleteValueW(hkey, RUN_VALUE_NAME);
+        }
+        let _ = RegCloseKey(hkey);
+    }
+}
+
+pub fn apply_process_priority(high: bool) {
+    unsafe {
+        let cls = if high {
+            ABOVE_NORMAL_PRIORITY_CLASS
+        } else {
+            NORMAL_PRIORITY_CLASS
+        };
+        let _ = SetPriorityClass(GetCurrentProcess(), cls);
+    }
 }
 
 pub fn config_path() -> PathBuf {

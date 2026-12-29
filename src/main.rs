@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 
+mod anim;
 mod config;
 mod d2d;
 mod launcher;
@@ -14,8 +15,10 @@ mod window_list;
 
 use chrono::Local;
 use std::cell::RefCell;
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
 use windows::core::w;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -24,20 +27,27 @@ use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, VK_SPACE,
+    GetAsyncKeyState, GetKeyState, RegisterHotKey, ReleaseCapture, SetCapture, TrackMouseEvent,
+    UnregisterHotKey, MOD_ALT, MOD_CONTROL, TME_LEAVE, TRACKMOUSEEVENT, VK_LBUTTON, VK_MENU,
+    VK_RBUTTON, VK_SPACE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, GetSystemMetrics,
-    PostQuitMessage, RegisterClassW, SetTimer, ShowWindow, TranslateMessage, CS_HREDRAW,
-    CS_VREDRAW, MSG, SM_CXSCREEN, SW_SHOWNOACTIVATE, WM_DESTROY, WM_HOTKEY, WM_LBUTTONDOWN,
-    WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_TIMER, WM_USER, WNDCLASSW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClassNameW, GetCursorPos, GetMessageW,
+    GetSystemMetrics, GetWindowThreadProcessId, KillTimer, PostQuitMessage, RegisterClassW,
+    SetTimer, ShowWindow, TranslateMessage, WindowFromPoint, CS_HREDRAW, CS_VREDRAW, MSG,
+    SM_CXSCREEN, SW_HIDE, SW_SHOWNOACTIVATE, WM_CAPTURECHANGED, WM_DESTROY, WM_HOTKEY,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WM_TIMER, WM_USER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 
+const WM_MOUSELEAVE: u32 = 0x02A3;
+
+use anim::{Spring, VsyncPacer};
 use config::AppConfig;
 use d2d::{
-    draw_circle, draw_rounded_box, draw_text, rect_contains, rgba, D2DContext, FontWeight,
-    TextAlign,
+    draw_bgra_image, draw_circle, draw_rounded_box, draw_text, rect_contains, rgba, D2DContext,
+    FontWeight, TextAlign,
 };
 use media::MediaService;
 use notifications::NotificationService;
@@ -46,7 +56,9 @@ use system_info::{CpuTracker, MemoryInfo, VolumeState};
 use window_list::TaskbarApp;
 
 const APPBAR_CALLBACK: u32 = WM_USER + 101;
+const WM_ANIM_TICK: u32 = WM_USER + 102;
 const TIMER_REFRESH: usize = 1;
+const TIMER_TRAY_WATCH: usize = 2;
 const HOTKEY_QL: i32 = 1001;
 
 #[derive(Clone)]
@@ -68,12 +80,38 @@ struct BarApp {
     ime: &'static str,
     vol: VolumeState,
     apps: Vec<TaskbarApp>,
+    tray_items: Vec<tray::TrayAppItem>,
+    tray_expanded: bool,
+    tray_pill_rect: Option<D2D_RECT_F>,
+    tray_drag_key: Option<String>,
+    tray_drag_start_x: f32,
+    tray_dragging: bool,
+    tray_watch_was_down: bool,
+    last_tray_rclick_pid: u32,
+    pill_rects: Vec<(String, D2D_RECT_F)>,
+    pill_target_rects: Vec<(String, D2D_RECT_F)>,
+    pill_drag_id: Option<String>,
+    pill_drag_hit_id: Option<String>,
+    pill_drag_start_x: f32,
+    pill_drag_offset_x: f32,
+    pill_drag_cur_x: f32,
+    pill_dragging: bool,
     media: MediaService,
     notifs: NotificationService,
     popups: PopupManager,
     hits: Vec<BarHit>,
     hover_x: f32,
     hover_y: f32,
+    tracking_mouse: bool,
+    vsync: VsyncPacer,
+    last_anim_at: Instant,
+    pill_anim_x: HashMap<String, Spring>,
+    pill_anim_w: HashMap<String, Spring>,
+    pill_hover_t: HashMap<String, Spring>,
+    tray_anim_x: HashMap<String, Spring>,
+    tooltip_shown_at: Instant,
+    tooltip_last_id: String,
+    tooltip_visible: bool,
     last_minute: String,
     tick_count: u64,
 }
@@ -88,7 +126,7 @@ fn main() {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
 
         // Single-instance mutex
-        let _mutex = CreateMutexW(None, true, w!("Local\\NiriBarWinSingleInstance"));
+        let _mutex = CreateMutexW(None, true, w!("Local\\WinGlassBarSingleInstance"));
         if windows::Win32::Foundation::GetLastError()
             == windows::Win32::Foundation::ERROR_ALREADY_EXISTS
         {
@@ -97,11 +135,16 @@ fn main() {
     }
 
     let cfg = AppConfig::load();
+    config::apply_process_priority(cfg.high_priority);
+    config::ensure_embedded_font();
     if cfg.align_taskbar_top || cfg.hide_native_taskbar {
-        taskbar_ctrl::align_native_taskbar_top_and_autohide(
+        let changed = taskbar_ctrl::align_native_taskbar_top_and_autohide(
             cfg.align_taskbar_top,
             cfg.hide_native_taskbar,
         );
+        if changed {
+            taskbar_ctrl::restart_explorer_once();
+        }
     }
     if cfg.hide_native_taskbar {
         taskbar_ctrl::set_taskbar_autohide_state(true);
@@ -109,6 +152,7 @@ fn main() {
     }
 
     popups::register_popup_classes();
+    tray::start_tray_monitor();
 
     let d2d = match D2DContext::new() {
         Ok(ctx) => ctx,
@@ -140,17 +184,18 @@ fn main() {
         let _ = RegisterClassW(&tip_wc);
 
         let screen_w = GetSystemMetrics(SM_CXSCREEN);
-        let total_h = cfg.bar_height + cfg.bar_padding_top;
+        let total_h_dip = cfg.bar_height + cfg.bar_padding_top;
+        let total_h_phys = d2d.px(total_h_dip);
 
         let hwnd = CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
             w!("NiriBarMainWnd"),
-            w!("niri-bar-win"),
+            w!("WinGlassBar"),
             WS_POPUP,
             0,
             0,
             screen_w,
-            total_h,
+            total_h_phys,
             HWND::default(),
             None,
             hinst,
@@ -174,11 +219,12 @@ fn main() {
         )
         .unwrap_or_default();
 
-        taskbar_ctrl::register_appbar(hwnd, screen_w, total_h, APPBAR_CALLBACK);
+        taskbar_ctrl::register_appbar(hwnd, screen_w, total_h_phys, APPBAR_CALLBACK);
         let _ = RegisterHotKey(hwnd, HOTKEY_QL, MOD_CONTROL | MOD_ALT, VK_SPACE.0 as u32);
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         SetTimer(hwnd, TIMER_REFRESH, 1000, None);
 
+        let dpi_scale = d2d.scale;
         let mut app = Box::new(BarApp {
             hwnd,
             tooltip_hwnd,
@@ -191,12 +237,38 @@ fn main() {
             ime: system_info::sample_ime_label(),
             vol: system_info::get_volume_state(),
             apps: window_list::list_taskbar_apps(hwnd),
+            tray_items: tray::list_tray_items(),
+            tray_expanded: false,
+            tray_pill_rect: None,
+            tray_drag_key: None,
+            tray_drag_start_x: 0.0,
+            tray_dragging: false,
+            tray_watch_was_down: false,
+            last_tray_rclick_pid: 0,
+            pill_rects: Vec::new(),
+            pill_target_rects: Vec::new(),
+            pill_drag_id: None,
+            pill_drag_hit_id: None,
+            pill_drag_start_x: 0.0,
+            pill_drag_offset_x: 0.0,
+            pill_drag_cur_x: 0.0,
+            pill_dragging: false,
             media,
             notifs,
-            popups: PopupManager::new(installed_apps),
+            popups: PopupManager::new(installed_apps, dpi_scale),
             hits: Vec::new(),
             hover_x: -1.0,
             hover_y: -1.0,
+            tracking_mouse: false,
+            vsync: VsyncPacer::start(hwnd, WM_ANIM_TICK),
+            last_anim_at: Instant::now(),
+            pill_anim_x: HashMap::new(),
+            pill_anim_w: HashMap::new(),
+            pill_hover_t: HashMap::new(),
+            tray_anim_x: HashMap::new(),
+            tooltip_shown_at: Instant::now(),
+            tooltip_last_id: String::new(),
+            tooltip_visible: false,
             last_minute: Local::now().format("%H:%M").to_string(),
             tick_count: 0,
         });
@@ -246,22 +318,72 @@ unsafe extern "system" fn bar_wnd_proc(
     let app = &mut *ptr;
 
     match msg {
+        WM_ANIM_TICK => {
+            app.vsync.ack_tick();
+            app.on_anim_frame();
+            return LRESULT(0);
+        }
         WM_TIMER => {
-            app.on_tick();
+            if wparam.0 == TIMER_TRAY_WATCH {
+                app.check_tray_outside_click();
+            } else {
+                app.on_tick();
+            }
             return LRESULT(0);
         }
         WM_HOTKEY => {
             if wparam.0 as i32 == HOTKEY_QL {
                 app.popups.toggle(PopupKind::QuickLaunch, 0, 180, app.screen_w, &app.cfg);
                 app.render_popup();
+                app.ensure_anim();
             }
             return LRESULT(0);
         }
         WM_MOUSEMOVE => {
-            app.hover_x = (lparam.0 & 0xFFFF) as i16 as f32;
-            app.hover_y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            if !app.tracking_mouse {
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                if TrackMouseEvent(&mut tme).is_ok() {
+                    app.tracking_mouse = true;
+                }
+            }
+            app.hover_x = (lparam.0 & 0xFFFF) as i16 as f32 / app.d2d.scale;
+            app.hover_y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / app.d2d.scale;
+            app.on_tray_drag_move(app.hover_x, app.hover_y);
+            app.on_pill_drag_move(app.hover_x);
             app.render();
             app.render_tooltip();
+            app.ensure_anim();
+            return LRESULT(0);
+        }
+        WM_MOUSELEAVE => {
+            app.tracking_mouse = false;
+            if !app.tray_dragging && !app.pill_dragging {
+                app.hover_x = -1.0;
+                app.hover_y = -1.0;
+                app.tooltip_visible = false;
+                app.tooltip_last_id.clear();
+                let _ = ShowWindow(app.tooltip_hwnd, SW_HIDE);
+                app.render();
+                app.ensure_anim();
+            }
+            return LRESULT(0);
+        }
+        WM_CAPTURECHANGED => {
+            if app.tray_dragging || app.pill_dragging {
+                let _ = app.cfg.save();
+            }
+            app.tray_drag_key = None;
+            app.tray_dragging = false;
+            app.pill_drag_id = None;
+            app.pill_drag_hit_id = None;
+            app.pill_dragging = false;
+            app.render();
+            app.ensure_anim();
             return LRESULT(0);
         }
         WM_MOUSEWHEEL => {
@@ -274,9 +396,23 @@ unsafe extern "system" fn bar_wnd_proc(
             return LRESULT(0);
         }
         WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
-            let x = (lparam.0 & 0xFFFF) as i16 as f32;
-            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            let x = (lparam.0 & 0xFFFF) as i16 as f32 / app.d2d.scale;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / app.d2d.scale;
             app.on_bar_click(x, y, msg);
+            return LRESULT(0);
+        }
+        WM_LBUTTONUP => {
+            let x = (lparam.0 & 0xFFFF) as i16 as f32 / app.d2d.scale;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / app.d2d.scale;
+            app.on_tray_lbutton_up(x, y);
+            app.on_pill_lbutton_up(x, y);
+            let _ = ReleaseCapture();
+            return LRESULT(0);
+        }
+        WM_RBUTTONUP => {
+            let x = (lparam.0 & 0xFFFF) as i16 as f32 / app.d2d.scale;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / app.d2d.scale;
+            app.on_tray_rbutton_up(x, y);
             return LRESULT(0);
         }
         WM_DESTROY => {
@@ -290,6 +426,214 @@ unsafe extern "system" fn bar_wnd_proc(
 }
 
 impl BarApp {
+    fn ensure_anim(&mut self) {
+        self.last_anim_at = Instant::now();
+        self.vsync.wake();
+    }
+
+    fn on_anim_frame(&mut self) {
+        let now = Instant::now();
+        let dt = now.duration_since(self.last_anim_at).as_secs_f32().clamp(0.001, 0.04);
+        self.last_anim_at = now;
+
+        let bar_dirty = self.render_inner(dt);
+        let toast_dirty = self.popups.tick_toasts(&self.cfg, self.screen_w, &self.d2d, dt);
+        let popup_dirty = self.popups.needs_anim();
+        if popup_dirty && self.popups.kind != PopupKind::None {
+            self.render_popup_dt(dt);
+        }
+        let tip_dirty = self.tooltip_visible && self.tooltip_shown_at.elapsed() < Duration::from_millis(120);
+        if tip_dirty {
+            self.render_tooltip();
+        }
+        if !bar_dirty && !toast_dirty && !popup_dirty && !tip_dirty {
+            self.vsync.sleep();
+        }
+    }
+
+    fn set_tray_expanded(&mut self, expanded: bool) {
+        if self.tray_expanded == expanded {
+            return;
+        }
+        self.tray_expanded = expanded;
+        self.tray_watch_was_down = true;
+        if !expanded {
+            self.last_tray_rclick_pid = 0;
+        }
+        self.ensure_anim();
+        unsafe {
+            if expanded {
+                SetTimer(self.hwnd, TIMER_TRAY_WATCH, 60, None);
+            } else {
+                let _ = KillTimer(self.hwnd, TIMER_TRAY_WATCH);
+            }
+        }
+    }
+
+    fn sort_tray_items(&mut self) {
+        let order = &self.cfg.tray_order;
+        if order.is_empty() {
+            return;
+        }
+        self.tray_items.sort_by_key(|it| {
+            let nl = it.name.to_lowercase();
+            order
+                .iter()
+                .position(|o| o.to_lowercase() == nl)
+                .unwrap_or(usize::MAX)
+        });
+    }
+
+    fn on_tray_drag_move(&mut self, x: f32, y: f32) {
+        let Some(drag_key) = self.tray_drag_key.clone() else {
+            return;
+        };
+        if !self.tray_dragging && (x - self.tray_drag_start_x).abs() > 6.0 {
+            self.tray_dragging = true;
+        }
+        if !self.tray_dragging {
+            return;
+        }
+        let target_key = self
+            .hit_at(x, y)
+            .and_then(|h| h.id.strip_prefix("tray_app:"))
+            .map(|s| s.to_string());
+        if let Some(tkey) = target_key {
+            if tkey != drag_key {
+                let i1 = self.tray_items.iter().position(|t| t.key == drag_key);
+                let i2 = self.tray_items.iter().position(|t| t.key == tkey);
+                if let (Some(a), Some(b)) = (i1, i2) {
+                    self.tray_items.swap(a, b);
+                    self.cfg.tray_order = self.tray_items.iter().map(|t| t.name.clone()).collect();
+                    // Also mirror pinned order if both are pinned
+                    let n1 = self.tray_items[a].name.to_lowercase();
+                    let n2 = self.tray_items[b].name.to_lowercase();
+                    let p1 = self
+                        .cfg
+                        .pinned_tray_apps
+                        .iter()
+                        .position(|p| n1.contains(&p.to_lowercase()));
+                    let p2 = self
+                        .cfg
+                        .pinned_tray_apps
+                        .iter()
+                        .position(|p| n2.contains(&p.to_lowercase()));
+                    if let (Some(pa), Some(pb)) = (p1, p2) {
+                        if pa != pb {
+                            self.cfg.pinned_tray_apps.swap(pa, pb);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn on_tray_lbutton_up(&mut self, _x: f32, _y: f32) {
+        let Some(drag_key) = self.tray_drag_key.take() else {
+            return;
+        };
+        let was_dragging = self.tray_dragging;
+        self.tray_dragging = false;
+        if was_dragging {
+            let _ = self.cfg.save();
+            self.render();
+            return;
+        }
+        let alt_down = unsafe { (GetKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0 };
+        if let Some(item) = self.tray_items.iter().find(|t| t.key == drag_key).cloned() {
+            if alt_down {
+                if let Some(pos) = self
+                    .cfg
+                    .pinned_tray_apps
+                    .iter()
+                    .position(|p| item.name.to_lowercase().contains(&p.to_lowercase()))
+                {
+                    self.cfg.pinned_tray_apps.remove(pos);
+                } else {
+                    self.cfg.pinned_tray_apps.push(item.name.clone());
+                }
+                let _ = self.cfg.save();
+            } else {
+                tray::send_tray_click(&item, tray::TrayClick::Left);
+                self.set_tray_expanded(false);
+            }
+            self.render();
+        }
+    }
+
+    fn on_tray_rbutton_up(&mut self, x: f32, y: f32) {
+        if let Some(tkey) = self
+            .hit_at(x, y)
+            .and_then(|h| h.id.strip_prefix("tray_app:"))
+            .map(|s| s.to_string())
+        {
+            if let Some(item) = self.tray_items.iter().find(|t| t.key == tkey).cloned() {
+                unsafe {
+                    let mut pid: u32 = 0;
+                    GetWindowThreadProcessId(HWND(item.hwnd as *mut _), Some(&mut pid));
+                    self.last_tray_rclick_pid = pid;
+                }
+                // Keep tray open so the app's native context menu is never cancelled
+                tray::send_tray_click(&item, tray::TrayClick::Right);
+            }
+        }
+    }
+
+    fn check_tray_outside_click(&mut self) {
+        if !self.tray_expanded {
+            unsafe {
+                let _ = KillTimer(self.hwnd, TIMER_TRAY_WATCH);
+            }
+            return;
+        }
+        unsafe {
+            let ldown = (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0;
+            let rdown = (GetAsyncKeyState(VK_RBUTTON.0 as i32) as u16 & 0x8000) != 0;
+            let any_down = ldown || rdown;
+            if !any_down {
+                self.tray_watch_was_down = false;
+                return;
+            }
+            // Only react on fresh press edge so holding down or releasing never misfires
+            if self.tray_watch_was_down {
+                return;
+            }
+            self.tray_watch_was_down = true;
+
+            let mut pt = POINT::default();
+            if GetCursorPos(&mut pt).is_ok() {
+                let cx = pt.x as f32 / self.d2d.scale;
+                let cy = pt.y as f32 / self.d2d.scale;
+                let inside = self
+                    .tray_pill_rect
+                    .map(|r| rect_contains(r, cx, cy))
+                    .unwrap_or(false);
+                if inside {
+                    return;
+                }
+                // If clicking inside a Win32 popup menu (#32768) or the right-clicked tray app's own menu,
+                // keep the tray expanded so the user can quit/manage multiple tray apps smoothly.
+                let hit_hwnd = WindowFromPoint(pt);
+                if !hit_hwnd.0.is_null() {
+                    let mut cls = [0u16; 64];
+                    let n = GetClassNameW(hit_hwnd, &mut cls);
+                    if n > 0 && String::from_utf16_lossy(&cls[..n as usize]) == "#32768" {
+                        return;
+                    }
+                    if self.last_tray_rclick_pid != 0 {
+                        let mut hit_pid: u32 = 0;
+                        GetWindowThreadProcessId(hit_hwnd, Some(&mut hit_pid));
+                        if hit_pid == self.last_tray_rclick_pid {
+                            return;
+                        }
+                    }
+                }
+                self.set_tray_expanded(false);
+                self.render();
+            }
+        }
+    }
+
     fn on_tick(&mut self) {
         self.tick_count += 1;
         self.cpu.sample();
@@ -297,12 +641,21 @@ impl BarApp {
         self.ime = system_info::sample_ime_label();
         self.vol = system_info::get_volume_state();
         self.apps = window_list::list_taskbar_apps(self.hwnd);
+        if self.tick_count % 2 == 0 && !self.tray_dragging {
+            self.tray_items = tray::list_tray_items();
+            self.sort_tray_items();
+        }
 
         // Drain new Windows notifications -> built-in smoked-glass Toast
-        for item in self.notifs.drain_new_toasts() {
+        let new_toasts = self.notifs.drain_new_toasts();
+        let had_new_toasts = !new_toasts.is_empty();
+        for item in new_toasts {
             self.popups.show_toast(item, &self.cfg, self.screen_w, &self.d2d);
         }
-        self.popups.tick_toasts(&self.cfg, self.screen_w, &self.d2d);
+        let toast_anim = self.popups.tick_toasts(&self.cfg, self.screen_w, &self.d2d, 0.016);
+        if had_new_toasts || toast_anim {
+            self.ensure_anim();
+        }
 
         // Check due reminders every minute
         let cur_min = Local::now().format("%H:%M").to_string();
@@ -319,7 +672,10 @@ impl BarApp {
             taskbar_ctrl::hide_native_taskbar();
         }
 
-        self.render();
+        let bar_dirty = self.render_inner(0.016);
+        if bar_dirty || self.popups.needs_anim() {
+            self.ensure_anim();
+        }
         if self.popups.kind != PopupKind::None {
             self.render_popup();
         }
@@ -359,26 +715,141 @@ impl BarApp {
             PopupAction::None => {}
         }
         self.render_popup();
+        self.ensure_anim();
     }
 
     fn render_popup(&mut self) {
+        self.render_popup_dt(0.008);
+    }
+
+    fn render_popup_dt(&mut self, dt: f32) {
         self.popups
-            .render(&self.d2d, &mut self.cfg, &self.media, &self.notifs);
+            .render(&self.d2d, &mut self.cfg, &self.media, &self.notifs, dt);
     }
 
     fn hit_at(&self, x: f32, y: f32) -> Option<&BarHit> {
         self.hits.iter().find(|h| rect_contains(h.rect, x, y))
     }
 
+    fn hit_to_pill_id(hit_id: &str) -> Option<&'static str> {
+        if hit_id == "quick_launch" {
+            Some("quick_launch")
+        } else if hit_id.starts_with("app:") {
+            Some("taskbar")
+        } else if hit_id == "clock" {
+            Some("clock")
+        } else if matches!(hit_id, "media" | "media_prev" | "media_play" | "media_next") {
+            Some("media")
+        } else if hit_id == "cpu" {
+            Some("cpu")
+        } else if hit_id == "memory" {
+            Some("memory")
+        } else if hit_id == "language" {
+            Some("language")
+        } else if hit_id == "volume" {
+            Some("volume")
+        } else if hit_id == "systray_toggle" {
+            Some("systray")
+        } else if hit_id == "notifications" {
+            Some("notifications")
+        } else if hit_id == "power" {
+            Some("power")
+        } else {
+            None
+        }
+    }
+
+    fn on_pill_drag_move(&mut self, x: f32) {
+        let Some(drag_id) = self.pill_drag_id.clone() else {
+            return;
+        };
+        if !self.pill_dragging && (x - self.pill_drag_start_x).abs() > 8.0 {
+            self.pill_dragging = true;
+        }
+        if !self.pill_dragging {
+            return;
+        }
+        let screen_w_dip = self.screen_w as f32 / self.d2d.scale;
+        let pad_x = self.cfg.bar_padding_x as f32;
+        let drag_w = self
+            .pill_target_rects
+            .iter()
+            .find(|(id, _)| *id == drag_id)
+            .map(|(_, r)| r.right - r.left)
+            .unwrap_or(40.0);
+        let new_x = (x - self.pill_drag_offset_x).clamp(pad_x, (screen_w_dip - pad_x - drag_w).max(pad_x));
+        self.pill_drag_cur_x = new_x;
+
+        if self.cfg.free_pill_layout {
+            if self.cfg.free_pill_x.is_empty() {
+                for (pid, rect) in &self.pill_target_rects {
+                    self.cfg.free_pill_x.insert(pid.clone(), rect.left);
+                }
+            }
+            self.cfg.free_pill_x.insert(drag_id, new_x);
+        } else {
+            // Compare dragged pill's leading edge against immediate neighbors' TARGET centers
+            // so wide pills dragging over narrow pills swap immediately with zero overlap stall or ping-pong!
+            let drag_left = new_x;
+            let drag_right = new_x + drag_w;
+            let try_reorder = |order: &mut Vec<String>, target_rects: &[(String, D2D_RECT_F)]| {
+                let Some(pos) = order.iter().position(|s| s == &drag_id) else {
+                    return;
+                };
+                if let Some(left_idx) = (0..pos).rev().find(|&i| target_rects.iter().any(|(id, _)| id == &order[i])) {
+                    if let Some((_, lr)) = target_rects.iter().find(|(id, _)| id == &order[left_idx]) {
+                        let left_center = (lr.left + lr.right) * 0.5;
+                        if drag_left < left_center {
+                            order.swap(pos, left_idx);
+                            return;
+                        }
+                    }
+                }
+                if let Some(right_idx) = ((pos + 1)..order.len()).find(|&i| target_rects.iter().any(|(id, _)| id == &order[i])) {
+                    if let Some((_, rr)) = target_rects.iter().find(|(id, _)| id == &order[right_idx]) {
+                        let right_center = (rr.left + rr.right) * 0.5;
+                        if drag_right > right_center {
+                            order.swap(pos, right_idx);
+                        }
+                    }
+                }
+            };
+            try_reorder(&mut self.cfg.right_order, &self.pill_target_rects);
+            try_reorder(&mut self.cfg.left_order, &self.pill_target_rects);
+        }
+    }
+
+    fn on_pill_lbutton_up(&mut self, x: f32, _y: f32) {
+        let Some(_drag_id) = self.pill_drag_id.take() else {
+            return;
+        };
+        let hit_id = self.pill_drag_hit_id.take();
+        let was_dragging = self.pill_dragging;
+        self.pill_dragging = false;
+        if was_dragging {
+            let _ = self.cfg.save();
+            self.render();
+            return;
+        }
+        if let Some(hid) = hit_id {
+            self.execute_bar_action(&hid, x, WM_LBUTTONDOWN);
+        }
+    }
+
     fn on_bar_click(&mut self, x: f32, y: f32, msg: u32) {
         let hit = self.hit_at(x, y).cloned();
-        let popup_y = self.cfg.bar_height + self.cfg.bar_padding_top + 6;
+        let popup_y = self.d2d.px(self.cfg.bar_height + self.cfg.bar_padding_top + 6);
+        let phys_x = (x * self.d2d.scale).round() as i32;
 
         let Some(h) = hit else {
+            if self.tray_expanded {
+                self.set_tray_expanded(false);
+                self.render();
+            }
             if msg == WM_RBUTTONDOWN {
                 self.popups.toggle(
                     PopupKind::ContextMenu,
-                    x as i32,
+                    phys_x,
                     popup_y,
                     self.screen_w,
                     &self.cfg,
@@ -388,10 +859,20 @@ impl BarApp {
             return;
         };
 
-        if msg == WM_RBUTTONDOWN && !h.id.starts_with("app:") && h.id != "cpu" && h.id != "memory" && h.id != "volume" {
+        if self.tray_expanded && h.id != "systray_toggle" && !h.id.starts_with("tray_app:") {
+            self.set_tray_expanded(false);
+        }
+
+        if msg == WM_RBUTTONDOWN
+            && !h.id.starts_with("app:")
+            && !h.id.starts_with("tray_app:")
+            && h.id != "cpu"
+            && h.id != "memory"
+            && h.id != "volume"
+        {
             self.popups.toggle(
                 PopupKind::ContextMenu,
-                x as i32,
+                phys_x,
                 popup_y,
                 self.screen_w,
                 &self.cfg,
@@ -400,9 +881,53 @@ impl BarApp {
             return;
         }
 
-        if h.id == "quick_launch" {
+        if let Some(tkey) = h.id.strip_prefix("tray_app:") {
+            if msg == WM_LBUTTONDOWN {
+                self.tray_drag_key = Some(tkey.to_string());
+                self.tray_drag_start_x = x;
+                self.tray_dragging = false;
+                unsafe {
+                    SetCapture(self.hwnd);
+                }
+            } else if msg == WM_MBUTTONDOWN {
+                if let Some(item) = self.tray_items.iter().find(|t| t.key == tkey).cloned() {
+                    tray::send_tray_click(&item, tray::TrayClick::Middle);
+                }
+            }
+            return;
+        }
+
+        if msg == WM_LBUTTONDOWN {
+            if let Some(pid) = Self::hit_to_pill_id(&h.id) {
+                let left_x = self
+                    .pill_rects
+                    .iter()
+                    .find(|(id, _)| id == pid)
+                    .map(|(_, r)| r.left)
+                    .unwrap_or(x);
+                self.pill_drag_id = Some(pid.to_string());
+                self.pill_drag_hit_id = Some(h.id.clone());
+                self.pill_drag_start_x = x;
+                self.pill_drag_offset_x = x - left_x;
+                self.pill_drag_cur_x = left_x;
+                self.pill_dragging = false;
+                unsafe {
+                    SetCapture(self.hwnd);
+                }
+                return;
+            }
+        }
+
+        self.execute_bar_action(&h.id, x, msg);
+    }
+
+    fn execute_bar_action(&mut self, hit_id: &str, x: f32, msg: u32) {
+        let popup_y = self.d2d.px(self.cfg.bar_height + self.cfg.bar_padding_top + 6);
+        let phys_x = (x * self.d2d.scale).round() as i32;
+
+        if hit_id == "quick_launch" {
             self.popups.toggle(PopupKind::QuickLaunch, 0, 180, self.screen_w, &self.cfg);
-        } else if let Some(raw) = h.id.strip_prefix("app:") {
+        } else if let Some(raw) = hit_id.strip_prefix("app:") {
             if let Ok(hwnd_val) = raw.parse::<isize>() {
                 if msg == WM_RBUTTONDOWN {
                     window_list::close_window(hwnd_val);
@@ -410,104 +935,140 @@ impl BarApp {
                     window_list::toggle_window(hwnd_val);
                 }
             }
-        } else if h.id == "clock" {
+        } else if hit_id == "clock" {
             self.popups.toggle(
                 PopupKind::Calendar,
-                (self.screen_w - 390) / 2,
+                (self.screen_w - self.d2d.px(400)) / 2,
                 popup_y,
                 self.screen_w,
                 &self.cfg,
             );
-        } else if h.id == "media_prev" {
+        } else if hit_id == "media_prev" {
             self.media.prev_track();
-        } else if h.id == "media_play" {
+        } else if hit_id == "media_play" {
             self.media.toggle_play_pause();
-        } else if h.id == "media_next" {
+        } else if hit_id == "media_next" {
             self.media.next_track();
-        } else if h.id == "media" {
+        } else if hit_id == "media" {
             if msg == WM_MBUTTONDOWN {
                 self.media.toggle_play_pause();
             } else {
-                self.popups.toggle(PopupKind::Media, x as i32 - 140, popup_y, self.screen_w, &self.cfg);
+                self.popups.toggle(PopupKind::Media, phys_x - self.d2d.px(140), popup_y, self.screen_w, &self.cfg);
             }
-        } else if h.id == "cpu" {
+        } else if hit_id == "cpu" {
             if msg == WM_RBUTTONDOWN {
                 system_info::open_task_manager();
             }
-        } else if h.id == "memory" {
+        } else if hit_id == "memory" {
             if msg == WM_RBUTTONDOWN {
                 system_info::open_task_manager();
             } else {
                 self.mem_show_percent = !self.mem_show_percent;
             }
-        } else if h.id == "volume" {
+        } else if hit_id == "volume" {
             if msg == WM_RBUTTONDOWN {
                 system_info::toggle_mute();
                 self.vol = system_info::get_volume_state();
             } else {
-                self.popups.toggle(PopupKind::Volume, x as i32 - 140, popup_y, self.screen_w, &self.cfg);
+                self.popups.toggle(PopupKind::Volume, phys_x - self.d2d.px(140), popup_y, self.screen_w, &self.cfg);
             }
-        } else if h.id == "systray" {
-            self.popups.toggle(PopupKind::Tray, x as i32 - 120, popup_y, self.screen_w, &self.cfg);
-        } else if h.id == "notifications" {
+        } else if hit_id == "systray_toggle" {
+            let next = !self.tray_expanded;
+            self.set_tray_expanded(next);
+            if self.tray_expanded {
+                self.tray_items = tray::list_tray_items();
+                self.sort_tray_items();
+            }
+        } else if hit_id == "notifications" {
             self.popups.toggle(
                 PopupKind::Notifications,
-                self.screen_w - 360,
+                self.screen_w - self.d2d.px(360),
                 popup_y,
                 self.screen_w,
                 &self.cfg,
             );
-        } else if h.id == "power" {
+        } else if hit_id == "power" {
             self.popups.toggle(PopupKind::Power, 0, 180, self.screen_w, &self.cfg);
         }
 
         self.render();
         self.render_popup();
+        self.ensure_anim();
     }
 
-    fn render_tooltip(&self) {
-        let Some(hit) = self.hit_at(self.hover_x, self.hover_y) else {
+    fn render_tooltip(&mut self) {
+        if self.popups.kind != PopupKind::None {
+            self.tooltip_visible = false;
+            self.tooltip_last_id.clear();
+            unsafe {
+                let _ = ShowWindow(self.tooltip_hwnd, windows::Win32::UI::WindowsAndMessaging::SW_HIDE);
+            }
+            return;
+        }
+        let Some(hit) = self.hit_at(self.hover_x, self.hover_y).cloned() else {
+            self.tooltip_visible = false;
+            self.tooltip_last_id.clear();
             unsafe {
                 let _ = ShowWindow(self.tooltip_hwnd, windows::Win32::UI::WindowsAndMessaging::SW_HIDE);
             }
             return;
         };
         if hit.tooltip.is_empty() {
+            self.tooltip_visible = false;
+            self.tooltip_last_id.clear();
             unsafe {
                 let _ = ShowWindow(self.tooltip_hwnd, windows::Win32::UI::WindowsAndMessaging::SW_HIDE);
             }
             return;
         }
+        if !self.tooltip_visible || self.tooltip_last_id != hit.id {
+            self.tooltip_shown_at = Instant::now();
+            self.tooltip_last_id = hit.id.clone();
+            self.tooltip_visible = true;
+        }
+        let fade_t = (self.tooltip_shown_at.elapsed().as_secs_f32() / 0.11).clamp(0.0, 1.0);
+        let tip_alpha = (fade_t * 255.0).round().clamp(1.0, 255.0) as u8;
         let fmt = self.d2d.make_format("Microsoft YaHei UI", 12.0, FontWeight::Medium, TextAlign::Left, true);
         let (tw, th) = self.d2d.measure_text(&hit.tooltip, &fmt, 280.0);
-        let w = (tw.ceil() as i32 + 20).clamp(60, 300);
-        let h = (th.ceil() as i32 + 12).clamp(28, 160);
-        let x = ((hit.rect.left + hit.rect.right) * 0.5 - w as f32 * 0.5)
-            .clamp(8.0, (self.screen_w - w - 8) as f32) as i32;
-        let y = self.cfg.bar_height + self.cfg.bar_padding_top + 6;
+        let w_dip = (tw.ceil() as i32 + 20).clamp(60, 300);
+        let h_dip = (th.ceil() as i32 + 12).clamp(28, 160);
+        let w_phys = self.d2d.px(w_dip);
+        let h_phys = self.d2d.px(h_dip);
+        let mid_phys = ((hit.rect.left + hit.rect.right) * 0.5) * self.d2d.scale;
+        let x = (mid_phys - w_phys as f32 * 0.5)
+            .clamp(8.0, (self.screen_w - w_phys - 8) as f32) as i32;
+        let y = self.d2d.px(self.cfg.bar_height + self.cfg.bar_padding_top + 6);
         unsafe {
             let _ = ShowWindow(self.tooltip_hwnd, SW_SHOWNOACTIVATE);
         }
-        self.d2d.render_layered(self.tooltip_hwnd, x, y, w, h, |rt| {
+        self.d2d.render_layered_alpha(self.tooltip_hwnd, x, y, w_phys, h_phys, tip_alpha, |rt| {
             draw_rounded_box(
                 rt,
-                D2D_RECT_F { left: 1.0, top: 1.0, right: w as f32 - 1.0, bottom: h as f32 - 1.0 },
+                D2D_RECT_F { left: 1.0, top: 1.0, right: w_dip as f32 - 1.0, bottom: h_dip as f32 - 1.0 },
                 8.0,
-                rgba(20, 22, 30, 0.72),
-                Some((rgba(255, 255, 255, 0.22), 1.0)),
+                rgba(20, 22, 30, 0.80),
+                Some((rgba(255, 255, 255, 0.10), 1.0)),
             );
             draw_text(
                 rt,
                 &hit.tooltip,
                 &fmt,
-                D2D_RECT_F { left: 10.0, top: 6.0, right: w as f32 - 10.0, bottom: h as f32 - 6.0 },
+                D2D_RECT_F { left: 10.0, top: 6.0, right: w_dip as f32 - 10.0, bottom: h_dip as f32 - 6.0 },
                 rgba(245, 247, 250, 0.96),
             );
         });
     }
 
     fn render(&mut self) {
+        if self.render_inner(0.008) {
+            self.ensure_anim();
+        }
+    }
+
+    fn render_inner(&mut self, dt: f32) -> bool {
         let total_h = self.cfg.bar_height + self.cfg.bar_padding_top;
+        let total_h_phys = self.d2d.px(total_h);
+        let screen_w_dip = self.screen_w as f32 / self.d2d.scale;
         let top = self.cfg.bar_padding_top as f32;
         let bottom = total_h as f32;
         let pad_x = self.cfg.bar_padding_x as f32;
@@ -522,6 +1083,8 @@ impl BarApp {
         let fmt_ui = self.d2d.make_format("Microsoft YaHei UI", 12.0, FontWeight::Medium, TextAlign::Center, false);
 
         let mut new_hits: Vec<BarHit> = Vec::new();
+        let mut new_pill_rects: Vec<(String, D2D_RECT_F)> = Vec::new();
+        let mut tray_rect_out: Option<D2D_RECT_F> = None;
         let ms = self.media.snapshot();
         let today_rems = reminders::active_today();
         let now = Local::now();
@@ -543,156 +1106,330 @@ impl BarApp {
         };
         let vol_str = format!("{vol_icon} {}%", self.vol.level);
 
-        self.d2d.render_layered(self.hwnd, 0, 0, self.screen_w, total_h, |rt| {
-            let draw_pill = |rect: D2D_RECT_F| {
-                let hov = rect_contains(rect, hx, hy);
-                draw_rounded_box(
-                    rt,
-                    rect,
-                    r,
-                    rgba(18, 20, 28, if hov { hover_alpha } else { alpha }),
-                    Some((rgba(255, 255, 255, if hov { 0.36 } else { 0.22 }), 1.0)),
-                );
+        let visible_tray: Vec<tray::TrayAppItem> = if self.tray_expanded {
+            self.tray_items.iter().take(24).cloned().collect()
+        } else {
+            self.tray_items
+                .iter()
+                .filter(|t| {
+                    self.cfg
+                        .pinned_tray_apps
+                        .iter()
+                        .any(|p| t.name.to_lowercase().contains(&p.to_lowercase()))
+                })
+                .take(12)
+                .cloned()
+                .collect()
+        };
+
+        // Precompute pill widths (fixed widths for CPU/Memory/Volume to eliminate digit-jump jitter)
+        let title_short: String = ms.title.chars().take(12).collect();
+        let media_cover_extra = if ms.cover.is_some() { 28.0 } else { 0.0 };
+        let media_w = if self.cfg.modules.media && ms.active {
+            let (tw, _) = self.d2d.measure_text(&title_short, &fmt_ui, 160.0);
+            Some(tw + 86.0 + media_cover_extra)
+        } else {
+            None
+        };
+        let clock_extra = if today_rems.is_empty() { 0.0 } else { 14.0 };
+        let clock_w = if self.cfg.modules.clock {
+            let (cw, _) = self.d2d.measure_text(&clock_str, &fmt_mono, 260.0);
+            Some(cw + 24.0 + clock_extra)
+        } else {
+            None
+        };
+        let tb_shown = self.apps.len().min(8);
+        let pill_width_of = |id: &str| -> Option<f32> {
+            match id {
+                "quick_launch" if self.cfg.modules.quick_launch => Some(32.0),
+                "taskbar" if self.cfg.modules.taskbar && tb_shown > 0 => Some(8.0 + tb_shown as f32 * 30.0),
+                "clock" => clock_w,
+                "media" => media_w,
+                "cpu" if self.cfg.modules.cpu => Some(78.0),
+                "memory" if self.cfg.modules.memory => Some(if self.mem_show_percent { 68.0 } else { 118.0 }),
+                "language" if self.cfg.modules.language => Some(32.0),
+                "volume" if self.cfg.modules.volume => Some(68.0),
+                "systray" if self.cfg.modules.systray => {
+                    Some(28.0 + visible_tray.len() as f32 * 24.0 + if visible_tray.is_empty() { 4.0 } else { 6.0 })
+                }
+                "notifications" if self.cfg.modules.notifications => Some(32.0),
+                "power" if self.cfg.modules.power_menu => Some(32.0),
+                _ => None,
+            }
+        };
+
+        // Compute aligned positions first, then apply free_pill_x overrides if enabled
+        let mut positioned: Vec<(String, f32, f32)> = Vec::new();
+        let mut lx = pad_x;
+        for id in &self.cfg.left_order {
+            if let Some(w) = pill_width_of(id) {
+                positioned.push((id.clone(), lx, w));
+                lx += w + 6.0;
+            }
+        }
+        if let Some(cw) = pill_width_of("clock") {
+            positioned.push(("clock".into(), (screen_w_dip - cw) * 0.5, cw));
+        }
+        let mut rx = screen_w_dip - pad_x;
+        let mut right_pos: Vec<(String, f32, f32)> = Vec::new();
+        for id in self.cfg.right_order.iter().rev() {
+            if let Some(w) = pill_width_of(id) {
+                right_pos.push((id.clone(), rx - w, w));
+                rx -= w + 6.0;
+            }
+        }
+        right_pos.reverse();
+        positioned.extend(right_pos);
+
+        if self.cfg.free_pill_layout {
+            for (id, x, w) in &mut positioned {
+                if let Some(&saved_x) = self.cfg.free_pill_x.get(id) {
+                    *x = saved_x.clamp(pad_x, (screen_w_dip - pad_x - *w).max(pad_x));
+                }
+            }
+        }
+
+        // Advance niri-style 2nd-order damped springs for pill positions, widths, and hover highlights
+        let mut anim_dirty = false;
+        let active_drag_id = if self.pill_dragging {
+            self.pill_drag_id.as_deref()
+        } else {
+            None
+        };
+        let mut new_target_rects: Vec<(String, D2D_RECT_F)> = Vec::with_capacity(positioned.len());
+        let mut draw_list: Vec<(String, f32, f32, f32)> = Vec::with_capacity(positioned.len());
+        for (id, target_x, target_w) in &positioned {
+            new_target_rects.push((
+                id.clone(),
+                D2D_RECT_F { left: *target_x, top, right: *target_x + *target_w, bottom },
+            ));
+            let sp_x = self
+                .pill_anim_x
+                .entry(id.clone())
+                .or_insert_with(|| Spring::snappy(*target_x));
+            let sp_w = self
+                .pill_anim_w
+                .entry(id.clone())
+                .or_insert_with(|| Spring::snappy(*target_w));
+            if active_drag_id == Some(id.as_str()) {
+                // Dragged pill smoothly tracks the cursor directly instead of jumping back to slot
+                sp_x.snap(self.pill_drag_cur_x);
+                sp_w.snap(*target_w);
+            } else {
+                sp_x.set_target(*target_x);
+                sp_w.set_target(*target_w);
+                if sp_x.step(dt, 0.35) {
+                    anim_dirty = true;
+                }
+                if sp_w.step(dt, 0.35) {
+                    anim_dirty = true;
+                }
+            }
+            let r_check = D2D_RECT_F { left: sp_x.value, top, right: sp_x.value + sp_w.value, bottom };
+            let target_hov = if rect_contains(r_check, hx, hy) || active_drag_id == Some(id.as_str()) {
+                1.0f32
+            } else {
+                0.0f32
+            };
+            let sp_hov = self
+                .pill_hover_t
+                .entry(id.clone())
+                .or_insert_with(|| Spring::hover(target_hov));
+            sp_hov.set_target(target_hov);
+            if sp_hov.step(dt, 0.008) {
+                anim_dirty = true;
+            }
+            draw_list.push((id.clone(), sp_x.value, sp_w.value, sp_hov.value.clamp(0.0, 1.0)));
+        }
+        // Draw dragged pill on top of neighbors
+        if let Some(did) = active_drag_id {
+            if let Some(pos) = draw_list.iter().position(|(id, _, _, _)| id == did) {
+                let item = draw_list.remove(pos);
+                draw_list.push(item);
+            }
+        }
+
+        // Advance springs for tray icon X offsets inside the systray pill
+        let mut tray_draw_xs: Vec<f32> = Vec::with_capacity(visible_tray.len());
+        for (i, t) in visible_tray.iter().enumerate() {
+            let target_off = 26.0 + i as f32 * 24.0;
+            let sp_off = self
+                .tray_anim_x
+                .entry(t.key.clone())
+                .or_insert_with(|| Spring::snappy(target_off));
+            if self.tray_dragging && self.tray_drag_key.as_deref() == Some(t.key.as_str()) {
+                sp_off.snap(target_off);
+            } else {
+                sp_off.set_target(target_off);
+                if sp_off.step(dt, 0.30) {
+                    anim_dirty = true;
+                }
+            }
+            tray_draw_xs.push(sp_off.value);
+        }
+
+        self.d2d.render_layered(self.hwnd, 0, 0, self.screen_w, total_h_phys, |rt| {
+            let draw_pill = |rect: D2D_RECT_F, hov_t: f32| {
+                let a = alpha + (hover_alpha - alpha) * hov_t;
+                draw_rounded_box(rt, rect, r, rgba(18, 20, 28, a), None);
             };
 
-            // ===== LEFT GROUP =====
-            let mut lx = pad_x;
-            if self.cfg.modules.quick_launch {
-                let rect = D2D_RECT_F { left: lx, top, right: lx + 32.0, bottom };
-                draw_pill(rect);
-                draw_text(rt, "\u{f002}", &fmt_icon, rect, rgba(245, 247, 250, 0.96));
-                new_hits.push(BarHit { rect, id: "quick_launch".into(), tooltip: "快速启动 (Ctrl+Alt+Space)".into() });
-                lx += 38.0;
-            }
-            if self.cfg.modules.taskbar && !self.apps.is_empty() {
-                let shown = self.apps.len().min(8);
-                let tb_w = 8.0 + shown as f32 * 30.0;
-                let tb_rect = D2D_RECT_F { left: lx, top, right: lx + tb_w, bottom };
-                draw_pill(tb_rect);
-                for (i, app) in self.apps.iter().take(shown).enumerate() {
-                    let ax = lx + 4.0 + i as f32 * 30.0;
-                    let ar = D2D_RECT_F { left: ax, top: top + 3.0, right: ax + 26.0, bottom: bottom - 3.0 };
-                    if app.is_foreground {
-                        draw_rounded_box(rt, ar, 7.0, rgba(255, 255, 255, 0.24), Some((rgba(255, 255, 255, 0.42), 1.0)));
-                    } else if rect_contains(ar, hx, hy) {
-                        draw_rounded_box(rt, ar, 7.0, rgba(255, 255, 255, 0.14), None);
+            for (id, px, pw, hov_t) in &draw_list {
+                let rect = D2D_RECT_F { left: *px, top, right: *px + *pw, bottom };
+                new_pill_rects.push((id.clone(), rect));
+                draw_pill(rect, *hov_t);
+
+                match id.as_str() {
+                    "quick_launch" => {
+                        draw_text(rt, "\u{f002}", &fmt_icon, rect, rgba(245, 247, 250, 0.96));
+                        new_hits.push(BarHit { rect, id: "quick_launch".into(), tooltip: String::new() });
                     }
-                    draw_text(rt, &app.short_label, &fmt_ui, ar, if app.is_minimized { rgba(245, 247, 250, 0.55) } else { rgba(245, 247, 250, 0.96) });
-                    new_hits.push(BarHit { rect: ar, id: format!("app:{}", app.hwnd), tooltip: app.title.clone() });
+                    "taskbar" => {
+                        for (i, app) in self.apps.iter().take(tb_shown).enumerate() {
+                            let ax = rect.left + 4.0 + i as f32 * 30.0;
+                            let ar = D2D_RECT_F { left: ax, top: top + 3.0, right: ax + 26.0, bottom: bottom - 3.0 };
+                            if app.is_foreground {
+                                draw_rounded_box(rt, ar, 7.0, rgba(255, 255, 255, 0.24), Some((rgba(255, 255, 255, 0.42), 1.0)));
+                            } else if rect_contains(ar, hx, hy) {
+                                draw_rounded_box(rt, ar, 7.0, rgba(255, 255, 255, 0.14), None);
+                            }
+                            if let Some(ref icon) = app.icon {
+                                let ix = ar.left + 4.0;
+                                let iy = (ar.top + ar.bottom) * 0.5 - 9.0;
+                                draw_bgra_image(
+                                    rt,
+                                    icon,
+                                    D2D_RECT_F { left: ix, top: iy, right: ix + 18.0, bottom: iy + 18.0 },
+                                );
+                            } else {
+                                draw_text(rt, &app.short_label, &fmt_ui, ar, if app.is_minimized { rgba(245, 247, 250, 0.55) } else { rgba(245, 247, 250, 0.96) });
+                            }
+                            new_hits.push(BarHit { rect: ar, id: format!("app:{}", app.hwnd), tooltip: String::new() });
+                        }
+                    }
+                    "clock" => {
+                        draw_text(
+                            rt,
+                            &clock_str,
+                            &fmt_mono,
+                            D2D_RECT_F { left: rect.left + 8.0, top, right: rect.right - 8.0 - clock_extra, bottom },
+                            rgba(245, 247, 250, 0.98),
+                        );
+                        if !today_rems.is_empty() {
+                            draw_circle(rt, rect.right - 12.0, (top + bottom) * 0.5, 3.5, rgba(255, 154, 162, 1.0));
+                        }
+                        let tip = if today_rems.is_empty() {
+                            String::new()
+                        } else {
+                            let lines: Vec<String> = today_rems
+                                .iter()
+                                .take(4)
+                                .map(|r| if r.time.is_empty() { format!("• {}", r.text) } else { format!("• {} {}", r.time, r.text) })
+                                .collect();
+                            format!("今日备忘（{}）：\n{}", today_rems.len(), lines.join("\n"))
+                        };
+                        new_hits.push(BarHit { rect, id: "clock".into(), tooltip: tip });
+                    }
+                    "power" => {
+                        draw_text(rt, "\u{f011}", &fmt_icon, rect, rgba(255, 154, 162, 0.98));
+                        new_hits.push(BarHit { rect, id: "power".into(), tooltip: String::new() });
+                    }
+                    "notifications" => {
+                        draw_text(rt, "\u{f0f3}", &fmt_icon, rect, rgba(245, 247, 250, 0.96));
+                        new_hits.push(BarHit { rect, id: "notifications".into(), tooltip: String::new() });
+                    }
+                    "systray" => {
+                        tray_rect_out = Some(rect);
+                        let toggle_r = D2D_RECT_F { left: rect.left + 2.0, top, right: rect.left + 26.0, bottom };
+                        draw_text(
+                            rt,
+                            if self.tray_expanded { "\u{f105}" } else { "\u{f104}" },
+                            &fmt_icon,
+                            toggle_r,
+                            rgba(245, 247, 250, 0.85),
+                        );
+                        new_hits.push(BarHit { rect: toggle_r, id: "systray_toggle".into(), tooltip: String::new() });
+                        for (i, t) in visible_tray.iter().enumerate() {
+                            let ix = rect.left + tray_draw_xs[i];
+                            if ix + 20.0 > rect.right {
+                                continue;
+                            }
+                            let ir = D2D_RECT_F { left: ix, top: top + 3.0, right: ix + 22.0, bottom: bottom - 3.0 };
+                            if rect_contains(ir, hx, hy) {
+                                draw_rounded_box(rt, ir, 6.0, rgba(255, 255, 255, 0.16), None);
+                            }
+                            if let Some(ref icon) = t.icon {
+                                let cy = (top + bottom) * 0.5;
+                                draw_bgra_image(
+                                    rt,
+                                    icon,
+                                    D2D_RECT_F { left: ix + 3.0, top: cy - 8.0, right: ix + 19.0, bottom: cy + 8.0 },
+                                );
+                            } else {
+                                let tag: String = t.name.chars().take(1).collect();
+                                draw_text(rt, &tag, &fmt_ui, ir, rgba(245, 247, 250, 0.92));
+                            }
+                            new_hits.push(BarHit {
+                                rect: ir,
+                                id: format!("tray_app:{}", t.key),
+                                tooltip: format!("{}（Alt+左键固定/取消）", t.name),
+                            });
+                        }
+                    }
+                    "volume" => {
+                        draw_text(rt, &vol_str, &fmt_mono, rect, rgba(245, 247, 250, 0.96));
+                        new_hits.push(BarHit { rect, id: "volume".into(), tooltip: String::new() });
+                    }
+                    "language" => {
+                        draw_text(rt, self.ime, &fmt_ui, rect, rgba(245, 247, 250, 0.96));
+                        new_hits.push(BarHit { rect, id: "language".into(), tooltip: String::new() });
+                    }
+                    "memory" => {
+                        draw_text(rt, &mem_str, &fmt_mono, rect, rgba(245, 247, 250, 0.96));
+                        new_hits.push(BarHit { rect, id: "memory".into(), tooltip: String::new() });
+                    }
+                    "cpu" => {
+                        draw_text(rt, &cpu_str, &fmt_mono, rect, rgba(245, 247, 250, 0.96));
+                        new_hits.push(BarHit { rect, id: "cpu".into(), tooltip: String::new() });
+                    }
+                    "media" => {
+                        if let Some(ref cov) = ms.cover {
+                            let cy = (top + bottom) * 0.5;
+                            draw_bgra_image(
+                                rt,
+                                cov,
+                                D2D_RECT_F {
+                                    left: rect.left + 7.0,
+                                    top: cy - 11.0,
+                                    right: rect.left + 29.0,
+                                    bottom: cy + 11.0,
+                                },
+                            );
+                        }
+                        let title_r = D2D_RECT_F { left: rect.left + 10.0 + media_cover_extra, top, right: rect.right - 68.0, bottom };
+                        draw_text(rt, &title_short, &fmt_ui, title_r, rgba(245, 247, 250, 0.96));
+                        let media_hit_r = D2D_RECT_F { left: rect.left, top, right: rect.right - 68.0, bottom };
+                        new_hits.push(BarHit { rect: media_hit_r, id: "media".into(), tooltip: String::new() });
+
+                        let p_r = D2D_RECT_F { left: rect.right - 66.0, top, right: rect.right - 46.0, bottom };
+                        let t_r = D2D_RECT_F { left: rect.right - 46.0, top, right: rect.right - 26.0, bottom };
+                        let n_r = D2D_RECT_F { left: rect.right - 26.0, top, right: rect.right - 6.0, bottom };
+                        draw_text(rt, "\u{f048}", &fmt_icon, p_r, rgba(245, 247, 250, 0.92));
+                        draw_text(rt, if ms.is_playing { "\u{f04c}" } else { "\u{f04b}" }, &fmt_icon, t_r, rgba(245, 247, 250, 0.98));
+                        draw_text(rt, "\u{f051}", &fmt_icon, n_r, rgba(245, 247, 250, 0.92));
+                        new_hits.push(BarHit { rect: p_r, id: "media_prev".into(), tooltip: String::new() });
+                        new_hits.push(BarHit { rect: t_r, id: "media_play".into(), tooltip: String::new() });
+                        new_hits.push(BarHit { rect: n_r, id: "media_next".into(), tooltip: String::new() });
+                    }
+                    _ => {}
                 }
-            }
-
-            // ===== CENTER GROUP (Clock + Reminder Dot) =====
-            if self.cfg.modules.clock {
-                let (cw, _) = self.d2d.measure_text(&clock_str, &fmt_mono, 260.0);
-                let extra = if today_rems.is_empty() { 0.0 } else { 14.0 };
-                let pill_w = cw + 24.0 + extra;
-                let cx = (self.screen_w as f32 - pill_w) * 0.5;
-                let rect = D2D_RECT_F { left: cx, top, right: cx + pill_w, bottom };
-                draw_pill(rect);
-                draw_text(
-                    rt,
-                    &clock_str,
-                    &fmt_mono,
-                    D2D_RECT_F { left: cx + 8.0, top, right: cx + pill_w - 8.0 - extra, bottom },
-                    rgba(245, 247, 250, 0.98),
-                );
-                if !today_rems.is_empty() {
-                    draw_circle(rt, cx + pill_w - 12.0, (top + bottom) * 0.5, 3.5, rgba(255, 154, 162, 1.0));
-                }
-                let tip = if today_rems.is_empty() {
-                    now.format("%Y年%m月%d日 %A").to_string()
-                } else {
-                    let lines: Vec<String> = today_rems
-                        .iter()
-                        .take(4)
-                        .map(|r| if r.time.is_empty() { format!("• {}", r.text) } else { format!("• {} {}", r.time, r.text) })
-                        .collect();
-                    format!("今日备忘（{}）：\n{}", today_rems.len(), lines.join("\n"))
-                };
-                new_hits.push(BarHit { rect, id: "clock".into(), tooltip: tip });
-            }
-
-            // ===== RIGHT GROUP (built right-to-left) =====
-            let mut rx = self.screen_w as f32 - pad_x;
-
-            if self.cfg.modules.power_menu {
-                let rect = D2D_RECT_F { left: rx - 32.0, top, right: rx, bottom };
-                draw_pill(rect);
-                draw_text(rt, "\u{f011}", &fmt_icon, rect, rgba(255, 154, 162, 0.98));
-                new_hits.push(BarHit { rect, id: "power".into(), tooltip: "电源菜单".into() });
-                rx -= 38.0;
-            }
-            if self.cfg.modules.notifications {
-                let rect = D2D_RECT_F { left: rx - 32.0, top, right: rx, bottom };
-                draw_pill(rect);
-                draw_text(rt, "\u{f0f3}", &fmt_icon, rect, rgba(245, 247, 250, 0.96));
-                new_hits.push(BarHit { rect, id: "notifications".into(), tooltip: "通知中心".into() });
-                rx -= 38.0;
-            }
-            if self.cfg.modules.systray {
-                let rect = D2D_RECT_F { left: rx - 32.0, top, right: rx, bottom };
-                draw_pill(rect);
-                draw_text(rt, "\u{f104}", &fmt_icon, rect, rgba(245, 247, 250, 0.85));
-                new_hits.push(BarHit { rect, id: "systray".into(), tooltip: "后台托盘应用".into() });
-                rx -= 38.0;
-            }
-            if self.cfg.modules.volume {
-                let (vw, _) = self.d2d.measure_text(&vol_str, &fmt_mono, 120.0);
-                let pw = vw + 20.0;
-                let rect = D2D_RECT_F { left: rx - pw, top, right: rx, bottom };
-                draw_pill(rect);
-                draw_text(rt, &vol_str, &fmt_mono, rect, rgba(245, 247, 250, 0.96));
-                new_hits.push(BarHit { rect, id: "volume".into(), tooltip: "左键调节 · 滚轮增减 · 右键静音".into() });
-                rx -= pw + 6.0;
-            }
-            if self.cfg.modules.language {
-                let rect = D2D_RECT_F { left: rx - 32.0, top, right: rx, bottom };
-                draw_pill(rect);
-                draw_text(rt, self.ime, &fmt_ui, rect, rgba(245, 247, 250, 0.96));
-                new_hits.push(BarHit { rect, id: "language".into(), tooltip: "输入法状态 (Shift 切换)".into() });
-                rx -= 38.0;
-            }
-            if self.cfg.modules.memory {
-                let (mw, _) = self.d2d.measure_text(&mem_str, &fmt_mono, 150.0);
-                let pw = mw + 20.0;
-                let rect = D2D_RECT_F { left: rx - pw, top, right: rx, bottom };
-                draw_pill(rect);
-                draw_text(rt, &mem_str, &fmt_mono, rect, rgba(245, 247, 250, 0.96));
-                new_hits.push(BarHit { rect, id: "memory".into(), tooltip: "左键切换百分比 · 右键任务管理器".into() });
-                rx -= pw + 6.0;
-            }
-            if self.cfg.modules.cpu {
-                let (cw, _) = self.d2d.measure_text(&cpu_str, &fmt_mono, 110.0);
-                let pw = cw + 20.0;
-                let rect = D2D_RECT_F { left: rx - pw, top, right: rx, bottom };
-                draw_pill(rect);
-                draw_text(rt, &cpu_str, &fmt_mono, rect, rgba(245, 247, 250, 0.96));
-                new_hits.push(BarHit { rect, id: "cpu".into(), tooltip: "右键打开任务管理器".into() });
-                rx -= pw + 6.0;
-            }
-            if self.cfg.modules.media && ms.active {
-                let title_short: String = ms.title.chars().take(12).collect();
-                let (tw, _) = self.d2d.measure_text(&title_short, &fmt_ui, 160.0);
-                let pw = tw + 86.0;
-                let rect = D2D_RECT_F { left: rx - pw, top, right: rx, bottom };
-                draw_pill(rect);
-                let title_r = D2D_RECT_F { left: rect.left + 10.0, top, right: rect.right - 68.0, bottom };
-                draw_text(rt, &title_short, &fmt_ui, title_r, rgba(245, 247, 250, 0.96));
-                new_hits.push(BarHit { rect: title_r, id: "media".into(), tooltip: format!("{} - {}", ms.title, ms.artist) });
-
-                let p_r = D2D_RECT_F { left: rect.right - 66.0, top, right: rect.right - 46.0, bottom };
-                let t_r = D2D_RECT_F { left: rect.right - 46.0, top, right: rect.right - 26.0, bottom };
-                let n_r = D2D_RECT_F { left: rect.right - 26.0, top, right: rect.right - 6.0, bottom };
-                draw_text(rt, "\u{f048}", &fmt_icon, p_r, rgba(245, 247, 250, 0.92));
-                draw_text(rt, if ms.is_playing { "\u{f04c}" } else { "\u{f04b}" }, &fmt_icon, t_r, rgba(245, 247, 250, 0.98));
-                draw_text(rt, "\u{f051}", &fmt_icon, n_r, rgba(245, 247, 250, 0.92));
-                new_hits.push(BarHit { rect: p_r, id: "media_prev".into(), tooltip: "上一曲".into() });
-                new_hits.push(BarHit { rect: t_r, id: "media_play".into(), tooltip: "播放 / 暂停".into() });
-                new_hits.push(BarHit { rect: n_r, id: "media_next".into(), tooltip: "下一曲".into() });
             }
         });
 
+        self.pill_rects = new_pill_rects;
+        self.pill_target_rects = new_target_rects;
+        self.tray_pill_rect = tray_rect_out;
         self.hits = new_hits;
+        anim_dirty
     }
 }

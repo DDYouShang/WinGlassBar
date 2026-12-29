@@ -5,18 +5,40 @@ use windows::Win32::System::Registry::{
     RegCloseKey, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
     KEY_READ, KEY_WRITE, REG_BINARY,
 };
+use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Shell::{
     SHAppBarMessage, ABE_TOP, ABM_NEW, ABM_REMOVE, ABM_SETPOS, ABM_SETSTATE, ABS_AUTOHIDE,
     APPBARDATA,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowExW, FindWindowW, ShowWindow, SW_HIDE, SW_SHOW,
+    FindWindowExW, GetWindowThreadProcessId, ShowWindow, SW_HIDE, SW_SHOW,
 };
+
+fn find_explorer_tray_hwnd() -> Option<HWND> {
+    unsafe {
+        let my_pid = GetCurrentProcessId();
+        let mut cur = HWND::default();
+        loop {
+            match FindWindowExW(HWND::default(), cur, w!("Shell_TrayWnd"), None) {
+                Ok(found) if !found.0.is_null() => {
+                    let mut pid: u32 = 0;
+                    GetWindowThreadProcessId(found, Some(&mut pid));
+                    if pid != my_pid {
+                        return Some(found);
+                    }
+                    cur = found;
+                }
+                _ => return None,
+            }
+        }
+    }
+}
 
 const STUCK_RECTS_PATH: windows::core::PCWSTR =
     w!("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StuckRects3");
 
-pub fn align_native_taskbar_top_and_autohide(align_top: bool, auto_hide: bool) {
+pub fn align_native_taskbar_top_and_autohide(align_top: bool, auto_hide: bool) -> bool {
+    let mut changed = false;
     unsafe {
         let mut hkey = HKEY::default();
         if RegOpenKeyExW(
@@ -42,7 +64,6 @@ pub fn align_native_taskbar_top_and_autohide(align_top: bool, auto_hide: bool) {
             .is_ok()
                 && len >= 16
             {
-                let mut changed = false;
                 let target_hide = if auto_hide { 3u8 } else { 2u8 };
                 if buf[8] != target_hide {
                     buf[8] = target_hide;
@@ -65,14 +86,29 @@ pub fn align_native_taskbar_top_and_autohide(align_top: bool, auto_hide: bool) {
             let _ = RegCloseKey(hkey);
         }
     }
+    changed
+}
+
+/// Restart Explorer silently once so Windows applies top-aligned taskbar immediately on first run.
+pub fn restart_explorer_once() {
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let _ = Command::new("taskkill")
+        .args(["/F", "/IM", "explorer.exe"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .status();
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    let _ = Command::new("explorer.exe")
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn();
+    std::thread::sleep(std::time::Duration::from_millis(1400));
 }
 
 pub fn hide_native_taskbar() {
     unsafe {
-        if let Ok(hwnd) = FindWindowW(w!("Shell_TrayWnd"), None) {
-            if !hwnd.0.is_null() {
-                let _ = ShowWindow(hwnd, SW_HIDE);
-            }
+        if let Some(hwnd) = find_explorer_tray_hwnd() {
+            let _ = ShowWindow(hwnd, SW_HIDE);
         }
         let mut sec = HWND::default();
         loop {
@@ -126,17 +162,15 @@ pub fn restore_native_taskbar() {
             let _ = RegCloseKey(hkey);
         }
 
-        if let Ok(hwnd) = FindWindowW(w!("Shell_TrayWnd"), None) {
-            if !hwnd.0.is_null() {
-                let _ = ShowWindow(hwnd, SW_SHOW);
-                let mut abd = APPBARDATA {
-                    cbSize: size_of::<APPBARDATA>() as u32,
-                    hWnd: hwnd,
-                    lParam: LPARAM(0),
-                    ..Default::default()
-                };
-                SHAppBarMessage(ABM_SETSTATE, &mut abd);
-            }
+        if let Some(hwnd) = find_explorer_tray_hwnd() {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            let mut abd = APPBARDATA {
+                cbSize: size_of::<APPBARDATA>() as u32,
+                hWnd: hwnd,
+                lParam: LPARAM(0),
+                ..Default::default()
+            };
+            SHAppBarMessage(ABM_SETSTATE, &mut abd);
         }
         let mut sec = HWND::default();
         loop {
@@ -153,16 +187,14 @@ pub fn restore_native_taskbar() {
 
 pub fn set_taskbar_autohide_state(enable: bool) {
     unsafe {
-        if let Ok(hwnd) = FindWindowW(w!("Shell_TrayWnd"), None) {
-            if !hwnd.0.is_null() {
-                let mut abd = APPBARDATA {
-                    cbSize: size_of::<APPBARDATA>() as u32,
-                    hWnd: hwnd,
-                    lParam: LPARAM(if enable { ABS_AUTOHIDE as isize } else { 0 }),
-                    ..Default::default()
-                };
-                SHAppBarMessage(ABM_SETSTATE, &mut abd);
-            }
+        if let Some(hwnd) = find_explorer_tray_hwnd() {
+            let mut abd = APPBARDATA {
+                cbSize: size_of::<APPBARDATA>() as u32,
+                hWnd: hwnd,
+                lParam: LPARAM(if enable { ABS_AUTOHIDE as isize } else { 0 }),
+                ..Default::default()
+            };
+            SHAppBarMessage(ABM_SETSTATE, &mut abd);
         }
     }
 }

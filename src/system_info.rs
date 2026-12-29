@@ -1,21 +1,31 @@
 use std::mem::size_of;
 use std::process::Command;
-use windows::core::PCWSTR;
+use windows::core::{GUID, PCWSTR};
 use windows::Win32::Foundation::{FILETIME, HWND, LPARAM, WPARAM};
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{
-    eConsole, eRender, IMMDeviceEnumerator, MMDeviceEnumerator, DEVICE_STATE_ACTIVE,
+    eCommunications, eConsole, eMultimedia, eRender, ERole, IMMDeviceEnumerator,
+    MMDeviceEnumerator, DEVICE_STATE_ACTIVE,
 };
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
+    CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_APARTMENTTHREADED, STGM_READ,
 };
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows::Win32::System::Threading::GetSystemTimes;
 use windows::Win32::UI::Input::Ime::ImmGetDefaultIMEWnd;
 use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyboardLayout;
+use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;
 use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetWindowThreadProcessId, SendMessageW,
 };
+
+const PKEY_DEVICE_FRIENDLY_NAME: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0),
+    pid: 14,
+};
+
+const CLSID_POLICY_CONFIG: GUID = GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9);
+const IID_POLICY_CONFIG: GUID = GUID::from_u128(0xf8679f50_850a_41cf_9c72_430f290290c8);
 
 #[derive(Debug, Clone, Default)]
 pub struct CpuTracker {
@@ -209,7 +219,17 @@ pub fn list_audio_devices() -> Vec<AudioDeviceItem> {
                             .ok()
                             .map(|p| p.to_string().unwrap_or_default())
                             .unwrap_or_default();
-                        let name = format!("输出设备 {}", i + 1);
+                        let friendly = dev
+                            .OpenPropertyStore(STGM_READ)
+                            .ok()
+                            .and_then(|st| st.GetValue(&PKEY_DEVICE_FRIENDLY_NAME).ok())
+                            .map(|pv| pv.to_string())
+                            .unwrap_or_default();
+                        let name = if friendly.trim().is_empty() {
+                            format!("输出设备 {}", i + 1)
+                        } else {
+                            friendly.trim().to_string()
+                        };
                         let active = !id.is_empty() && id == default_id;
                         result.push(AudioDeviceItem { id, name, active });
                     }
@@ -218,6 +238,43 @@ pub fn list_audio_devices() -> Vec<AudioDeviceItem> {
         }
     }
     result
+}
+
+pub fn set_default_audio_device(device_id: &str) {
+    if device_id.is_empty() {
+        return;
+    }
+    let wide: Vec<u16> = device_id.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let Ok(unk): Result<windows::core::IUnknown, _> =
+            CoCreateInstance(&CLSID_POLICY_CONFIG, None, CLSCTX_ALL)
+        else {
+            return;
+        };
+        let mut raw_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+        let hr = (windows::core::Interface::vtable(&unk).QueryInterface)(
+            windows::core::Interface::as_raw(&unk),
+            &IID_POLICY_CONFIG,
+            &mut raw_ptr,
+        );
+        if hr.is_err() || raw_ptr.is_null() {
+            return;
+        }
+        let vtbl = *(raw_ptr as *const *const usize);
+        let set_default: extern "system" fn(
+            *mut std::ffi::c_void,
+            PCWSTR,
+            ERole,
+        ) -> windows::core::HRESULT = std::mem::transmute(*vtbl.add(13));
+        let release: extern "system" fn(*mut std::ffi::c_void) -> u32 =
+            std::mem::transmute(*vtbl.add(2));
+
+        let _ = set_default(raw_ptr, PCWSTR(wide.as_ptr()), eConsole);
+        let _ = set_default(raw_ptr, PCWSTR(wide.as_ptr()), eMultimedia);
+        let _ = set_default(raw_ptr, PCWSTR(wide.as_ptr()), eCommunications);
+        let _ = release(raw_ptr);
+    }
 }
 
 pub fn open_task_manager() {
