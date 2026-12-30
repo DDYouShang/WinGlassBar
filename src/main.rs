@@ -129,6 +129,7 @@ struct BarApp {
     bar_anim_needed: bool,
     dock_anim_needed: bool,
     bar_hidden_for_fs: bool,
+    bar_hide_spring: Spring,
     tray_anim_x: HashMap<String, Spring>,
     tooltip_shown_at: Instant,
     tooltip_last_id: String,
@@ -349,6 +350,7 @@ fn main() {
             bar_anim_needed: true,
             dock_anim_needed: true,
             bar_hidden_for_fs: false,
+            bar_hide_spring: Spring::new(0.0, 560.0, 0.92),
             tray_anim_x: HashMap::new(),
             tooltip_shown_at: Instant::now(),
             tooltip_last_id: String::new(),
@@ -1320,6 +1322,18 @@ impl BarApp {
     fn render_inner(&mut self, dt: f32) -> bool {
         let total_h = self.cfg.bar_height + self.cfg.bar_padding_top;
         let total_h_phys = self.d2d.px(total_h);
+        let hide_anim_dirty = self.bar_hide_spring.step(dt, 0.004);
+        let hide_p = self.bar_hide_spring.value.clamp(0.0, 1.0);
+        if hide_p >= 0.99 {
+            unsafe {
+                let _ = ShowWindow(self.hwnd, SW_HIDE);
+            }
+            return hide_anim_dirty;
+        }
+        let bar_slide_y = -(hide_p * (total_h_phys + self.d2d.px(12)) as f32).round() as i32;
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+        }
         let screen_w_dip = self.screen_w as f32 / self.d2d.scale;
         let top = self.cfg.bar_padding_top as f32;
         let bottom = total_h as f32;
@@ -1467,7 +1481,7 @@ impl BarApp {
         }
 
         // Advance niri-style 2nd-order damped springs for pill positions, widths, and hover highlights
-        let mut anim_dirty = false;
+        let mut anim_dirty = hide_anim_dirty;
         let active_drag_id = if self.pill_dragging {
             self.pill_drag_id.as_deref()
         } else {
@@ -1545,7 +1559,7 @@ impl BarApp {
             tray_draw_xs.push(sp_off.value);
         }
 
-        self.d2d.render_layered(self.hwnd, 0, 0, self.screen_w, total_h_phys, |rt| {
+        self.d2d.render_layered(self.hwnd, 0, bar_slide_y, self.screen_w, total_h_phys, |rt| {
             let immersive = self.cfg.immersive_bar;
             let strip_ref = &self.glass_strip;
             let scale_x = self.d2d.scale;
@@ -2022,14 +2036,12 @@ impl BarApp {
                 }
             }
         }
-        if hide != self.bar_hidden_for_fs {
+        let target = if hide { 1.0 } else { 0.0 };
+        if hide != self.bar_hidden_for_fs || (self.bar_hide_spring.target - target).abs() > 0.01 {
             self.bar_hidden_for_fs = hide;
-            unsafe {
-                let _ = ShowWindow(
-                    self.hwnd,
-                    if hide { SW_HIDE } else { SW_SHOWNOACTIVATE },
-                );
-            }
+            self.bar_hide_spring.set_target(target);
+            self.bar_anim_needed = true;
+            self.ensure_anim();
         }
     }
 
