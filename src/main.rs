@@ -57,7 +57,6 @@ use popups::{PopupAction, PopupKind, PopupManager, LAST_CLICK};
 use system_info::{CpuTracker, MemoryInfo, VolumeState};
 use window_list::TaskbarApp;
 
-const APPBAR_CALLBACK: u32 = WM_USER + 101;
 const WM_ANIM_TICK: u32 = WM_USER + 102;
 const TIMER_REFRESH: usize = 1;
 const TIMER_TRAY_WATCH: usize = 2;
@@ -129,6 +128,7 @@ struct BarApp {
     bar_global_rgb: (f32, f32, f32),
     bar_anim_needed: bool,
     dock_anim_needed: bool,
+    bar_hidden_for_fs: bool,
     tray_anim_x: HashMap<String, Spring>,
     tooltip_shown_at: Instant,
     tooltip_last_id: String,
@@ -280,8 +280,9 @@ fn main() {
         )
         .unwrap_or_default();
 
+        taskbar_ctrl::restore_full_work_area(screen_w, screen_h);
         if cfg.reserve_work_area {
-            taskbar_ctrl::register_appbar(hwnd, screen_w, total_h_phys, APPBAR_CALLBACK);
+            taskbar_ctrl::clamp_maximized_windows(total_h_phys, &[hwnd, tooltip_hwnd, dock_hwnd]);
         }
         let _ = RegisterHotKey(hwnd, HOTKEY_QL, MOD_CONTROL | MOD_ALT, VK_SPACE.0 as u32);
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -347,6 +348,7 @@ fn main() {
             bar_global_rgb: (20.0, 22.0, 30.0),
             bar_anim_needed: true,
             dock_anim_needed: true,
+            bar_hidden_for_fs: false,
             tray_anim_x: HashMap::new(),
             tooltip_shown_at: Instant::now(),
             tooltip_last_id: String::new(),
@@ -481,6 +483,15 @@ unsafe extern "system" fn bar_wnd_proc(
             if wparam.0 == TIMER_TRAY_WATCH {
                 app.check_tray_outside_click();
             } else if wparam.0 == TIMER_DOCK_WATCH {
+                app.check_bar_fullscreen_hide();
+                if app.cfg.reserve_work_area && !app.bar_hidden_for_fs {
+                    let bar_bottom_px = app.d2d.px(app.cfg.bar_height + app.cfg.bar_padding_top);
+                    taskbar_ctrl::clamp_single_maximized_window(
+                        GetForegroundWindow(),
+                        bar_bottom_px,
+                        &[app.hwnd, app.dock_hwnd, app.popups.hwnd, app.tooltip_hwnd],
+                    );
+                }
                 app.update_glass_strip();
                 app.check_dock_auto_hide();
             } else {
@@ -830,9 +841,12 @@ impl BarApp {
         if self.cfg.hide_native_taskbar {
             taskbar_ctrl::hide_native_taskbar();
         }
-        if self.cfg.reserve_work_area {
-            let bar_bottom_px = self.d2d.px(self.cfg.bar_height + self.cfg.bar_padding_top + 2);
-            taskbar_ctrl::ensure_top_work_area(bar_bottom_px, self.screen_w, self.screen_h);
+        if self.cfg.reserve_work_area && !self.bar_hidden_for_fs {
+            let bar_bottom_px = self.d2d.px(self.cfg.bar_height + self.cfg.bar_padding_top);
+            taskbar_ctrl::clamp_maximized_windows(
+                bar_bottom_px,
+                &[self.hwnd, self.dock_hwnd, self.popups.hwnd, self.tooltip_hwnd],
+            );
         }
 
         // Drain new Windows notifications -> built-in smoked-glass Toast
@@ -894,11 +908,13 @@ impl BarApp {
         match self.popups.pending_action.clone() {
             PopupAction::ConfigChanged => {
                 self.popups.pending_action = PopupAction::None;
+                taskbar_ctrl::restore_full_work_area(self.screen_w, self.screen_h);
                 if self.cfg.reserve_work_area {
-                    let total_h = self.d2d.px(self.cfg.bar_height + self.cfg.bar_padding_top + 4);
-                    taskbar_ctrl::update_appbar_height(self.hwnd, self.screen_w, total_h);
-                } else {
-                    taskbar_ctrl::unregister_appbar(self.hwnd);
+                    let total_h = self.d2d.px(self.cfg.bar_height + self.cfg.bar_padding_top);
+                    taskbar_ctrl::clamp_maximized_windows(
+                        total_h,
+                        &[self.hwnd, self.dock_hwnd, self.popups.hwnd, self.tooltip_hwnd],
+                    );
                 }
                 self.render();
                 let _ = self.render_dock(0.008);
@@ -909,9 +925,13 @@ impl BarApp {
                 self.cfg.align_taskbar_top = want_top;
                 let _ = self.cfg.save();
                 taskbar_ctrl::apply_taskbar_edge_and_restart(want_top, self.cfg.hide_native_taskbar);
+                taskbar_ctrl::restore_full_work_area(self.screen_w, self.screen_h);
                 if self.cfg.reserve_work_area {
-                    let total_h = self.d2d.px(self.cfg.bar_height + self.cfg.bar_padding_top + 4);
-                    taskbar_ctrl::register_appbar(self.hwnd, self.screen_w, total_h, APPBAR_CALLBACK);
+                    let total_h = self.d2d.px(self.cfg.bar_height + self.cfg.bar_padding_top);
+                    taskbar_ctrl::clamp_maximized_windows(
+                        total_h,
+                        &[self.hwnd, self.dock_hwnd, self.popups.hwnd, self.tooltip_hwnd],
+                    );
                 }
                 if self.cfg.hide_native_taskbar {
                     taskbar_ctrl::set_taskbar_autohide_state(true);
@@ -1606,14 +1626,31 @@ impl BarApp {
             };
 
             if island_active {
-                for (id, px, pw, _) in &draw_list {
+                // Sort by current X position and group ONLY contiguous same-group neighbors
+                // so dragging one island between items of another never creates an overlapping box.
+                let mut sorted: Vec<(&str, f32, f32)> = draw_list
+                    .iter()
+                    .map(|(id, px, pw, _)| (id.as_str(), *px, *px + *pw))
+                    .collect();
+                sorted.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+
+                let mut prev_grp: Option<&'static str> = None;
+                let mut prev_right: f32 = -1000.0;
+                for (id, left, right) in sorted {
                     if let Some(grp) = island_group(id) {
-                        if let Some(entry) = drawn_groups.iter_mut().find(|(g, _, _)| *g == grp) {
-                            entry.1 = entry.1.min(*px);
-                            entry.2 = entry.2.max(*px + *pw);
-                        } else {
-                            drawn_groups.push((grp, *px, *px + *pw));
+                        if Some(grp) == prev_grp && (left - prev_right).abs() < 6.0 {
+                            if let Some(last) = drawn_groups.last_mut() {
+                                last.2 = last.2.max(right);
+                                prev_right = last.2;
+                                continue;
+                            }
                         }
+                        drawn_groups.push((grp, left, right));
+                        prev_grp = Some(grp);
+                        prev_right = right;
+                    } else {
+                        prev_grp = None;
+                        prev_right = -1000.0;
                     }
                 }
                 for &(_, gl, gr) in &drawn_groups {
@@ -1747,10 +1784,13 @@ impl BarApp {
                     )
                 };
 
-                // Subtle vertical divider on left edge of non-first sub-items inside an island
+                // Subtle vertical divider on left edge of non-first sub-items inside an island run
                 if in_island {
                     if let Some(grp) = island_group(id) {
-                        if let Some(&(_, gl, _)) = drawn_groups.iter().find(|(g, _, _)| *g == grp) {
+                        if let Some(&(_, gl, _)) = drawn_groups
+                            .iter()
+                            .find(|&&(g, gl, gr)| g == grp && rect.left >= gl - 2.0 && rect.right <= gr + 2.0)
+                        {
                             if rect.left > gl + 2.0 {
                                 let div_c = if global_pol > 0.5 { rgba(0, 0, 0, 0.12) } else { rgba(255, 255, 255, 0.14) };
                                 draw_rounded_box(
@@ -1949,8 +1989,52 @@ impl BarApp {
         }
     }
 
+    fn check_bar_fullscreen_hide(&mut self) {
+        let mut hide = false;
+        unsafe {
+            let fg = GetForegroundWindow();
+            if !fg.0.is_null()
+                && fg != self.hwnd
+                && fg != self.dock_hwnd
+                && fg != self.popups.hwnd
+            {
+                let mut cls = [0u16; 64];
+                let clen = windows::Win32::UI::WindowsAndMessaging::GetClassNameW(fg, &mut cls);
+                let cname = String::from_utf16_lossy(&cls[..clen as usize]);
+                if cname != "Progman" && cname != "WorkerW" && cname != "Shell_TrayWnd" {
+                    let mut fr = windows::Win32::Foundation::RECT::default();
+                    if GetWindowRect(fg, &mut fr).is_ok() {
+                        let bar_bottom_px = self.d2d.px(self.cfg.bar_height + self.cfg.bar_padding_top);
+                        let covers_width = fr.left <= 2 && fr.right >= self.screen_w - 2;
+                        let covers_bottom = fr.bottom >= self.screen_h - 2;
+                        let is_true_fs = covers_width && fr.top <= 2 && covers_bottom;
+                        // Also detect unmaximized fullscreen screenshot overlays (e.g. QQ / WeChat)
+                        // that align their top edge to `rcWork.top` instead of `y = 0`.
+                        let is_overlay_fs = covers_width
+                            && covers_bottom
+                            && !IsZoomed(fg).as_bool()
+                            && fr.top >= 0
+                            && fr.top <= bar_bottom_px + 6;
+                        if is_true_fs || is_overlay_fs {
+                            hide = true;
+                        }
+                    }
+                }
+            }
+        }
+        if hide != self.bar_hidden_for_fs {
+            self.bar_hidden_for_fs = hide;
+            unsafe {
+                let _ = ShowWindow(
+                    self.hwnd,
+                    if hide { SW_HIDE } else { SW_SHOWNOACTIVATE },
+                );
+            }
+        }
+    }
+
     fn update_glass_strip(&mut self) {
-        if !self.cfg.immersive_bar {
+        if !self.cfg.immersive_bar || self.bar_hidden_for_fs {
             return;
         }
         let bar_bottom_px = self.d2d.px(self.cfg.bar_height + self.cfg.bar_padding_top + 2);

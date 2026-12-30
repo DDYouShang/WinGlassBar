@@ -1,18 +1,22 @@
 use std::mem::size_of;
 use windows::core::w;
-use windows::Win32::Foundation::{HWND, LPARAM, RECT};
+use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
+use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
     KEY_READ, KEY_WRITE, REG_BINARY,
 };
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Shell::{
-    SHAppBarMessage, ABE_TOP, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS, ABM_SETSTATE,
-    ABS_AUTOHIDE, APPBARDATA,
+    SHAppBarMessage, ABM_REMOVE, ABM_SETSTATE, ABS_AUTOHIDE, APPBARDATA,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowExW, GetSystemMetrics, GetWindowThreadProcessId, ShowWindow, SystemParametersInfoW,
-    SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA, SPI_SETWORKAREA, SW_HIDE, SW_SHOW,
+    EnumWindows, FindWindowExW, GetClassNameW, GetSystemMetrics, GetWindowLongW, GetWindowRect,
+    GetWindowThreadProcessId, IsWindowVisible, IsZoomed, SetWindowPos, ShowWindow,
+    SystemParametersInfoW, GWL_EXSTYLE, SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA,
+    SPI_SETWORKAREA, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOW,
+    WS_EX_TOPMOST,
 };
 
 fn find_explorer_tray_hwnd() -> Option<HWND> {
@@ -290,7 +294,9 @@ pub fn set_taskbar_autohide_state(enable: bool) {
     }
 }
 
-pub fn ensure_top_work_area(min_top: i32, screen_w: i32, screen_h: i32) {
+/// Restore the global Windows work area back to the full primary monitor if a previous
+/// AppBar or earlier version left `rcWork.top > 0` (which shifts screenshot overlays like QQ NT).
+pub fn restore_full_work_area(screen_w: i32, screen_h: i32) {
     unsafe {
         let mut wa = RECT::default();
         if SystemParametersInfoW(
@@ -300,66 +306,120 @@ pub fn ensure_top_work_area(min_top: i32, screen_w: i32, screen_h: i32) {
             windows::Win32::UI::WindowsAndMessaging::SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
         )
         .is_ok()
+            && wa.top > 0
         {
-            if wa.top < min_top {
-                let target = RECT {
-                    left: 0,
-                    top: min_top,
-                    right: screen_w.max(GetSystemMetrics(SM_CXSCREEN)),
-                    bottom: screen_h.max(GetSystemMetrics(SM_CYSCREEN)),
-                };
-                let _ = SystemParametersInfoW(
-                    SPI_SETWORKAREA,
-                    0,
-                    Some(&target as *const _ as *mut _),
-                    windows::Win32::UI::WindowsAndMessaging::SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-                );
-            }
+            let full = RECT {
+                left: 0,
+                top: 0,
+                right: screen_w.max(GetSystemMetrics(SM_CXSCREEN)),
+                bottom: screen_h.max(GetSystemMetrics(SM_CYSCREEN)),
+            };
+            let _ = SystemParametersInfoW(
+                SPI_SETWORKAREA,
+                0,
+                Some(&full as *const _ as *mut _),
+                windows::Win32::UI::WindowsAndMessaging::SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+            );
+            let _ = windows::Win32::UI::WindowsAndMessaging::SendNotifyMessageW(
+                windows::Win32::UI::WindowsAndMessaging::HWND_BROADCAST,
+                windows::Win32::UI::WindowsAndMessaging::WM_SETTINGCHANGE,
+                windows::Win32::Foundation::WPARAM(SPI_SETWORKAREA.0 as usize),
+                LPARAM(0),
+            );
         }
     }
 }
 
-pub fn register_appbar(hwnd: HWND, width: i32, height: i32, callback_msg: u32) {
+/// Keep a single maximized normal window on the primary monitor cleanly below `min_top`
+/// without modifying the global Windows `rcWork` (so fullscreen apps and screenshot overlays
+/// like QQ NT stay aligned to `(0, 0)` with zero double-bar shift).
+pub fn clamp_single_maximized_window(hwnd: HWND, min_top: i32, exclude: &[HWND]) {
     unsafe {
-        let mut abd = APPBARDATA {
-            cbSize: size_of::<APPBARDATA>() as u32,
-            hWnd: hwnd,
-            uCallbackMessage: callback_msg,
-            uEdge: ABE_TOP,
-            rc: RECT {
-                left: 0,
-                top: 0,
-                right: width,
-                bottom: height,
-            },
-            lParam: LPARAM(0),
+        if hwnd.0.is_null() || exclude.iter().any(|&ex| ex == hwnd) {
+            return;
+        }
+        if !IsWindowVisible(hwnd).as_bool() || !IsZoomed(hwnd).as_bool() {
+            return;
+        }
+        let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        if (ex_style & WS_EX_TOPMOST.0) != 0 {
+            return;
+        }
+        let mut cls = [0u16; 64];
+        let n = GetClassNameW(hwnd, &mut cls);
+        if n > 0 {
+            let name = String::from_utf16_lossy(&cls[..n as usize]);
+            if matches!(
+                name.as_str(),
+                "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+            ) {
+                return;
+            }
+        }
+        let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
         };
-        SHAppBarMessage(ABM_NEW, &mut abd);
-        SHAppBarMessage(ABM_QUERYPOS, &mut abd);
-        abd.rc.bottom = abd.rc.top + height;
-        SHAppBarMessage(ABM_SETPOS, &mut abd);
-        ensure_top_work_area(height, width, GetSystemMetrics(SM_CYSCREEN));
+        if !GetMonitorInfoW(hmon, &mut mi).as_bool()
+            || mi.rcMonitor.left != 0
+            || mi.rcMonitor.top != 0
+        {
+            return;
+        }
+        let mut wr = RECT::default();
+        if GetWindowRect(hwnd, &mut wr).is_err() {
+            return;
+        }
+        let mut frame = wr;
+        let _ = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            &mut frame as *mut _ as *mut _,
+            size_of::<RECT>() as u32,
+        );
+        if frame.top >= min_top - 1 {
+            return;
+        }
+        let inset_top = (frame.top - wr.top).max(0);
+        let target_top = min_top - inset_top;
+        let new_h = (wr.bottom - target_top).max(120);
+        let _ = SetWindowPos(
+            hwnd,
+            HWND::default(),
+            wr.left,
+            target_top,
+            wr.right - wr.left,
+            new_h,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+        );
     }
 }
 
-pub fn update_appbar_height(hwnd: HWND, width: i32, height: i32) {
+struct ClampCtx {
+    min_top: i32,
+    exclude: [HWND; 4],
+    exclude_len: usize,
+}
+
+unsafe extern "system" fn enum_clamp_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let ctx = &*(lparam.0 as *const ClampCtx);
+    clamp_single_maximized_window(hwnd, ctx.min_top, &ctx.exclude[..ctx.exclude_len]);
+    BOOL(1)
+}
+
+/// Clamp all visible maximized normal windows on the primary monitor below `min_top`.
+pub fn clamp_maximized_windows(min_top: i32, exclude: &[HWND]) {
+    let mut ctx = ClampCtx {
+        min_top,
+        exclude: [HWND::default(); 4],
+        exclude_len: exclude.len().min(4),
+    };
+    for (i, &h) in exclude.iter().take(4).enumerate() {
+        ctx.exclude[i] = h;
+    }
     unsafe {
-        let mut abd = APPBARDATA {
-            cbSize: size_of::<APPBARDATA>() as u32,
-            hWnd: hwnd,
-            uEdge: ABE_TOP,
-            rc: RECT {
-                left: 0,
-                top: 0,
-                right: width,
-                bottom: height,
-            },
-            ..Default::default()
-        };
-        SHAppBarMessage(ABM_QUERYPOS, &mut abd);
-        abd.rc.bottom = abd.rc.top + height;
-        SHAppBarMessage(ABM_SETPOS, &mut abd);
-        ensure_top_work_area(height, width, GetSystemMetrics(SM_CYSCREEN));
+        let _ = EnumWindows(Some(enum_clamp_proc), LPARAM(&ctx as *const _ as isize));
     }
 }
 
