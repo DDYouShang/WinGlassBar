@@ -2559,7 +2559,7 @@ impl PopupManager {
                                 ("set_island_mode", "顶栏岛屿合并", cfg.island_mode),
                                 ("set_dock_mode", "底部程序坞模式", cfg.dock_mode),
                                 ("set_free_layout", "自由拖动胶囊位置", cfg.free_pill_layout),
-                                ("set_reserve_wa", "防最大化遮挡顶栏", cfg.reserve_work_area),
+                                ("set_reserve_wa", "防非全屏窗口遮挡顶栏", cfg.reserve_work_area),
                             ];
                             for (i, (tag, label, val)) in toggles.iter().enumerate() {
                                 let ty = 198.0 + i as f32 * 38.0;

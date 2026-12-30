@@ -8,6 +8,7 @@ use windows::Win32::System::Registry::{
     KEY_READ, KEY_WRITE, REG_BINARY,
 };
 use windows::Win32::System::Threading::GetCurrentProcessId;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
 use windows::Win32::UI::Shell::{
     SHAppBarMessage, ABM_REMOVE, ABM_SETSTATE, ABS_AUTOHIDE, APPBARDATA,
 };
@@ -15,8 +16,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, FindWindowExW, GetClassNameW, GetSystemMetrics, GetWindowLongW, GetWindowRect,
     GetWindowThreadProcessId, IsWindowVisible, IsZoomed, SetWindowPos, ShowWindow,
     SystemParametersInfoW, GWL_EXSTYLE, SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA,
-    SPI_SETWORKAREA, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOW,
-    WS_EX_TOPMOST,
+    SPI_SETWORKAREA, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE,
+    SW_SHOW, WS_EX_TOPMOST,
 };
 
 fn find_explorer_tray_hwnd() -> Option<HWND> {
@@ -330,15 +331,15 @@ pub fn restore_full_work_area(screen_w: i32, screen_h: i32) {
     }
 }
 
-/// Keep a single maximized normal window on the primary monitor cleanly below `min_top`
-/// without modifying the global Windows `rcWork` (so fullscreen apps and screenshot overlays
-/// like QQ NT stay aligned to `(0, 0)` with zero double-bar shift).
+/// Keep a single normal window (maximized or floating) on the primary monitor cleanly below
+/// `min_top` without modifying the global Windows `rcWork` (so fullscreen apps and screenshot
+/// overlays like QQ NT stay aligned to `(0, 0)` with zero double-bar shift).
 pub fn clamp_single_maximized_window(hwnd: HWND, min_top: i32, exclude: &[HWND]) {
     unsafe {
         if hwnd.0.is_null() || exclude.iter().any(|&ex| ex == hwnd) {
             return;
         }
-        if !IsWindowVisible(hwnd).as_bool() || !IsZoomed(hwnd).as_bool() {
+        if !IsWindowVisible(hwnd).as_bool() {
             return;
         }
         let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
@@ -351,7 +352,12 @@ pub fn clamp_single_maximized_window(hwnd: HWND, min_top: i32, exclude: &[HWND])
             let name = String::from_utf16_lossy(&cls[..n as usize]);
             if matches!(
                 name.as_str(),
-                "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+                "Progman"
+                    | "WorkerW"
+                    | "Shell_TrayWnd"
+                    | "Shell_SecondaryTrayWnd"
+                    | "#32768"
+                    | "tooltips_class32"
             ) {
                 return;
             }
@@ -383,16 +389,41 @@ pub fn clamp_single_maximized_window(hwnd: HWND, min_top: i32, exclude: &[HWND])
         }
         let inset_top = (frame.top - wr.top).max(0);
         let target_top = min_top - inset_top;
-        let new_h = (wr.bottom - target_top).max(120);
-        let _ = SetWindowPos(
-            hwnd,
-            HWND::default(),
-            wr.left,
-            target_top,
-            wr.right - wr.left,
-            new_h,
-            SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
-        );
+        if IsZoomed(hwnd).as_bool() {
+            let new_h = (wr.bottom - target_top).max(120);
+            let _ = SetWindowPos(
+                hwnd,
+                HWND::default(),
+                wr.left,
+                target_top,
+                wr.right - wr.left,
+                new_h,
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+            );
+        } else {
+            // Never fight active dragging while the left mouse button is held down.
+            if (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0 {
+                return;
+            }
+            // Skip fullscreen videos/games and unmaximized fullscreen overlays.
+            let covers_width = frame.left <= 2 && frame.right >= mi.rcMonitor.right - 2;
+            let covers_bottom = frame.bottom >= mi.rcMonitor.bottom - 2;
+            if covers_width && covers_bottom {
+                return;
+            }
+            if (frame.right - frame.left) < 120 || (frame.bottom - frame.top) < 80 {
+                return;
+            }
+            let _ = SetWindowPos(
+                hwnd,
+                HWND::default(),
+                wr.left,
+                target_top,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+            );
+        }
     }
 }
 
