@@ -405,6 +405,9 @@ unsafe extern "system" fn dock_wnd_proc(
 
     match msg {
         WM_MOUSEMOVE => {
+            if app.bar_hidden_for_fs {
+                return LRESULT(0);
+            }
             if !app.dock_tracking {
                 let mut tme = TRACKMOUSEEVENT {
                     cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
@@ -2006,8 +2009,14 @@ impl BarApp {
     fn check_bar_fullscreen_hide(&mut self) {
         let mut hide = false;
         unsafe {
+            if let Ok(state) = windows::Win32::UI::Shell::SHQueryUserNotificationState() {
+                if state == windows::Win32::UI::Shell::QUNS_RUNNING_D3D_FULL_SCREEN {
+                    hide = true;
+                }
+            }
             let fg = GetForegroundWindow();
-            if !fg.0.is_null()
+            if !hide
+                && !fg.0.is_null()
                 && fg != self.hwnd
                 && fg != self.dock_hwnd
                 && fg != self.popups.hwnd
@@ -2016,11 +2025,22 @@ impl BarApp {
                 let clen = windows::Win32::UI::WindowsAndMessaging::GetClassNameW(fg, &mut cls);
                 let cname = String::from_utf16_lossy(&cls[..clen as usize]);
                 if cname != "Progman" && cname != "WorkerW" && cname != "Shell_TrayWnd" {
+                    let style = windows::Win32::UI::WindowsAndMessaging::GetWindowLongW(
+                        fg,
+                        windows::Win32::UI::WindowsAndMessaging::GWL_STYLE,
+                    ) as u32;
+                    let has_caption_or_frame = (style
+                        & windows::Win32::UI::WindowsAndMessaging::WS_CAPTION.0)
+                        == windows::Win32::UI::WindowsAndMessaging::WS_CAPTION.0
+                        || (style & windows::Win32::UI::WindowsAndMessaging::WS_THICKFRAME.0) != 0;
+                    let is_normal_maximized = IsZoomed(fg).as_bool() && has_caption_or_frame;
                     let mut fr = windows::Win32::Foundation::RECT::default();
-                    if GetWindowRect(fg, &mut fr).is_ok() {
+                    if !is_normal_maximized && GetWindowRect(fg, &mut fr).is_ok() {
+                        let cur_w = GetSystemMetrics(SM_CXSCREEN).max(1);
+                        let cur_h = GetSystemMetrics(SM_CYSCREEN).max(1);
                         let bar_bottom_px = self.d2d.px(self.cfg.bar_height + self.cfg.bar_padding_top);
-                        let covers_width = fr.left <= 2 && fr.right >= self.screen_w - 2;
-                        let covers_bottom = fr.bottom >= self.screen_h - 2;
+                        let covers_width = fr.left <= 2 && fr.right >= cur_w - 2;
+                        let covers_bottom = fr.bottom >= cur_h - 2;
                         let is_true_fs = covers_width && fr.top <= 2 && covers_bottom;
                         // Also detect unmaximized fullscreen screenshot overlays (e.g. QQ / WeChat)
                         // that align their top edge to `rcWork.top` instead of `y = 0`.
@@ -2079,6 +2099,25 @@ impl BarApp {
         if !self.cfg.dock_mode || !self.cfg.modules.taskbar || self.apps.is_empty() {
             return;
         }
+        if self.bar_hidden_for_fs {
+            self.dock_tracking = false;
+            self.dock_hover_x = -1.0;
+            self.dock_hover_y = -1.0;
+            self.dock_leave_at = None;
+            if self.dock_revealed
+                || (self.dock_hide_spring.target - 1.0).abs() > 0.01
+                || self.dock_hide_spring.value < 0.99
+            {
+                self.dock_revealed = false;
+                self.dock_hide_spring.snap(1.0);
+                self.dock_anim_needed = false;
+                self.dock_hits.clear();
+                unsafe {
+                    let _ = ShowWindow(self.dock_hwnd, SW_HIDE);
+                }
+            }
+            return;
+        }
         let obstructed = self.dock_foreground_obstructs();
         let mut pt = POINT::default();
         let at_bottom_edge = unsafe {
@@ -2107,7 +2146,11 @@ impl BarApp {
 
     /// Render the floating macOS-style bottom smoked-glass Dock when `cfg.dock_mode` is enabled.
     fn render_dock(&mut self, dt: f32) -> bool {
-        if !self.cfg.dock_mode || !self.cfg.modules.taskbar || self.apps.is_empty() {
+        if !self.cfg.dock_mode
+            || !self.cfg.modules.taskbar
+            || self.apps.is_empty()
+            || self.bar_hidden_for_fs
+        {
             unsafe {
                 let _ = ShowWindow(self.dock_hwnd, SW_HIDE);
             }
